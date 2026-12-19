@@ -1,8 +1,8 @@
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 #include <juce_core/juce_core.h>
 
@@ -17,13 +17,13 @@ class LockFreeSpectrumFifo final
 public:
     static constexpr int kCapacity = 8192;
 
-    LockFreeSpectrumFifo() : fifo(kCapacity) {}
+    LockFreeSpectrumFifo() : fifo(kCapacity), dryRing(static_cast<size_t>(kCapacity), 0.0f), wetRing(static_cast<size_t>(kCapacity), 0.0f) {}
 
     void reset() noexcept
     {
         fifo.reset();
-        dryRing.fill(0.0f);
-        wetRing.fill(0.0f);
+        std::fill(dryRing.begin(), dryRing.end(), 0.0f);
+        std::fill(wetRing.begin(), wetRing.end(), 0.0f);
     }
 
     // Audio thread ONLY (wait-free, lock-free, zero allocation)
@@ -80,8 +80,8 @@ public:
 
 private:
     juce::AbstractFifo fifo;
-    std::array<float, kCapacity> dryRing {};
-    std::array<float, kCapacity> wetRing {};
+    std::vector<float> dryRing;
+    std::vector<float> wetRing;
     std::atomic<std::uint64_t> totalPushedSamples { 0 };
 };
 

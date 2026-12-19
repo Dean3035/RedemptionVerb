@@ -137,20 +137,33 @@ public:
         erLineL.allocate(maxErSamples);
         erLineR.allocate(maxErSamples);
 
-        // 2. Pre-allocate 4-stage 8-channel Hadamard input diffusion lines
-        // Max diffusion delay per stage at diffScaleMs=1.60: stage 0 (~8ms), 1 (~16ms), 2 (~27.5ms), 3 (~43ms)
-        const std::array<float, kDiffStages> stageMaxMs { 9.0f, 17.0f, 29.0f, 45.0f };
+        // 2. Pre-allocate 4-stage 8-channel Hadamard input diffusion lines (sized per channel to keep 96 kHz total <= 800 KB)
+        constexpr std::array<std::array<float, kChannels>, kDiffStages> kBaseDiffMsAlloc {{
+            {{  1.31f,  1.79f,  2.27f,  2.83f,  3.49f,  4.09f,  4.63f,  5.03f }},
+            {{  2.93f,  3.89f,  4.91f,  6.07f,  7.01f,  8.11f,  9.07f,  9.77f }},
+            {{  5.41f,  7.19f,  9.29f, 11.17f, 13.03f, 14.81f, 16.09f, 17.21f }},
+            {{  9.67f, 12.23f, 15.11f, 18.01f, 20.89f, 23.11f, 25.39f, 26.87f }}
+        }};
         for (int s = 0; s < kDiffStages; ++s)
         {
-            const int cap = static_cast<int>(std::ceil(stageMaxMs[static_cast<size_t>(s)] * 0.001 * sr)) + 16;
+            const size_t su = static_cast<size_t>(s);
             for (int c = 0; c < kChannels; ++c)
-                diffLines[static_cast<size_t>(s)][static_cast<size_t>(c)].allocate(cap);
+            {
+                const size_t cu = static_cast<size_t>(c);
+                const float maxMs = kBaseDiffMsAlloc[su][cu] * 1.56f;
+                const int cap = static_cast<int>(std::ceil(maxMs * 0.001 * sr)) + 16;
+                diffLines[su][cu].allocate(cap);
+            }
         }
 
-        // 3. Pre-allocate 8 main FDN delay lines for 1.50x max size + max LFO excursion (~1.2 ms)
-        const int maxLoopSamples = static_cast<int>(std::ceil((kMaxLoopMs * kMaxSizeScale + 2.0) * 0.001 * sr)) + 16;
+        // 3. Pre-allocate 8 main FDN delay lines per-channel for 1.50x max size + max LFO excursion (~1.2 ms)
+        constexpr std::array<float, kChannels> kMaxChannelLoopMs { 44.0f, 52.5f, 61.5f, 71.0f, 80.5f, 90.0f, 98.0f, 106.0f };
         for (int c = 0; c < kChannels; ++c)
-            fdnLines[static_cast<size_t>(c)].allocate(maxLoopSamples);
+        {
+            const size_t cu = static_cast<size_t>(c);
+            const int maxLoopSamples = static_cast<int>(std::ceil((kMaxChannelLoopMs[cu] * kMaxSizeScale + 2.0) * 0.001 * sr)) + 16;
+            fdnLines[cu].allocate(maxLoopSamples);
+        }
 
         // Parameter smoothers
         decaySmoothCoeff  = 1.0f - std::exp(-1.0f / static_cast<float>(0.030 * sr));
@@ -164,9 +177,9 @@ public:
         // Cap size slew so longest FDN delay line moves <= 0.30 samples/sample (zero Doppler screech)
         maxSizeDeltaPerSample = 0.30f / std::max(1.0f, static_cast<float>(kMaxLoopMs * 0.001 * sr));
 
-        // 5 Hz DC blocker & 200 Hz low-shelf crossover for v0.3 dual-band bass_mult (clean 125 Hz vs 1 kHz separation)
+        // 5 Hz DC blocker & 260 Hz low-shelf crossover for accurate <200 Hz LF damping & clean 125 Hz vs 1 kHz bass_mult separation
         dcAlpha         = std::exp(-static_cast<float>(kTwoPi * 5.0 / sr));
-        bassShelfAlpha  = std::exp(-static_cast<float>(kTwoPi * 200.0 / sr));
+        bassShelfAlpha  = std::exp(-static_cast<float>(kTwoPi * 260.0 / sr));
         bassSmoothCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(0.025 * sr));
         erLpAlpha       = std::exp(-static_cast<float>(kTwoPi * std::min(7500.0, sr * 0.35) / sr));
 
@@ -295,25 +308,23 @@ public:
         const float lpMag1k      = (1.0f - dampAlpha) / lpDenom;
         const float invLpMag1k   = 1.0f / std::max(0.65f, lpMag1k);
 
+        constexpr float kMaxLoopGain = 0.9975f;
         std::array<float, kChannels> subNormalG {};
         std::array<float, kChannels> subBassRatio {};
-        const bool applyBassShelf = (std::abs(subMidBass - 1.0f) > 1.0e-3f);
         for (int c = 0; c < kChannels; ++c)
         {
             const size_t cu = static_cast<size_t>(c);
             const float loopSec = (baseLoopSamples[cu] * subSizeRef) / srF;
             const float rawG = std::exp(-kLn10Times3 * loopSec / std::max(0.20f, subMidDecay));
-            subNormalG[cu] = std::clamp(rawG * invLpMag1k, 0.01f, 0.9985f);
-            if (applyBassShelf)
-            {
-                // Bound total low-band loop gain strictly < 0.9975 so bass_mult=2.0x @ decay=20s never self-oscillates!
-                const float bassG = std::min(0.9975f, std::exp(-kLn10Times3 * loopSec / std::max(0.05f, subMidDecay * subMidBass)));
-                subBassRatio[cu] = std::clamp(bassG / std::max(0.01f, subNormalG[cu]), 0.15f, 1.35f);
-            }
-            else
-            {
-                subBassRatio[cu] = 1.0f;
-            }
+            subNormalG[cu] = std::clamp(rawG * invLpMag1k, 0.01f, kMaxLoopGain);
+            // Always run dual-band bass shelf (including bass_mult == 1.00x!) so LF (< 200 Hz)
+            // tracks exact target T60 * bassMult and never inherits HF damping's invLpMag1k boost.
+            const float bassG = std::clamp(std::exp(-kLn10Times3 * loopSec / std::max(0.05f, subMidDecay * subMidBass)),
+                                           0.01f, kMaxLoopGain);
+            const float maxSafeRatio = std::min(1.50f, kMaxLoopGain / std::max(0.01f, subNormalG[cu]));
+            // Compensate 1-pole 260 Hz shelf rolloff at ~125 Hz when counteracting heavy HF invLpMag1k boost
+            const float targetRatio = bassG / std::max(0.01f, subNormalG[cu]);
+            subBassRatio[cu] = std::clamp(targetRatio, 0.10f, maxSafeRatio);
         }
         (void) invN;
 
@@ -411,9 +422,9 @@ public:
                 dampState[cu] = (1.0f - dampAlpha) * val + dampAlpha * dampState[cu];
                 val = dampState[cu] * oneMinusFreeze + val * freezeMix;
 
-                // Phase 3 low-shelf bass_mult hook
+                // Always-active dual-band low-shelf (accurate LF T60 at 1.00x and smooth across 1.00x)
                 bassLp[cu] = (1.0f - bassShelfAlpha) * val + bassShelfAlpha * bassLp[cu];
-                if (applyBassShelf && freezeMix < 0.99f)
+                if (freezeMix < 0.99f)
                     val = (val - bassLp[cu]) + bassLp[cu] * (subBassRatio[cu] * oneMinusFreeze + freezeMix);
 
                 // Gentle 5 Hz DC blocker when not frozen
@@ -545,6 +556,7 @@ private:
         std::vector<float> buf;
         int mask = 0;
         int writePos = 0;
+        int validSamples = 0;
 
         void allocate(int minSamples)
         {
@@ -554,25 +566,31 @@ private:
             buf.assign(static_cast<size_t>(cap), 0.0f);
             mask = cap - 1;
             writePos = 0;
+            validSamples = 0;
         }
 
         [[nodiscard]] int capacity() const noexcept { return static_cast<int>(buf.size()); }
 
+        // O(1) bounded real-time clear (< 0.1 us even at 192 kHz): unread lags strictly return 0.0f
         void clear() noexcept
         {
-            std::fill(buf.begin(), buf.end(), 0.0f);
             writePos = 0;
+            validSamples = 0;
         }
 
         inline void write(float x) noexcept
         {
             buf[static_cast<size_t>(writePos)] = x;
             writePos = (writePos + 1) & mask;
+            if (validSamples <= mask)
+                ++validSamples;
         }
 
         [[nodiscard]] inline float readInt(int delaySamples) const noexcept
         {
             const int d = std::clamp(delaySamples, 1, mask - 2);
+            if (validSamples <= mask && d > validSamples)
+                return 0.0f;
             return buf[static_cast<size_t>((writePos - d) & mask)];
         }
 
@@ -582,13 +600,25 @@ private:
             const int di = static_cast<int>(d);
             const float f = d - static_cast<float>(di);
 
-            const float ym1 = buf[static_cast<size_t>((writePos - di + 1) & mask)];
-            const float y0  = buf[static_cast<size_t>((writePos - di)     & mask)];
-            if (f < 1.0e-5f)
-                return y0;
-
-            const float y1  = buf[static_cast<size_t>((writePos - di - 1) & mask)];
-            const float y2  = buf[static_cast<size_t>((writePos - di - 2) & mask)];
+            float ym1, y0, y1, y2;
+            if (validSamples > mask)
+            {
+                ym1 = buf[static_cast<size_t>((writePos - di + 1) & mask)];
+                y0  = buf[static_cast<size_t>((writePos - di)     & mask)];
+                if (f < 1.0e-5f)
+                    return y0;
+                y1  = buf[static_cast<size_t>((writePos - di - 1) & mask)];
+                y2  = buf[static_cast<size_t>((writePos - di - 2) & mask)];
+            }
+            else
+            {
+                ym1 = (di - 1 <= validSamples) ? buf[static_cast<size_t>((writePos - di + 1) & mask)] : 0.0f;
+                y0  = (di     <= validSamples) ? buf[static_cast<size_t>((writePos - di)     & mask)] : 0.0f;
+                if (f < 1.0e-5f)
+                    return y0;
+                y1  = (di + 1 <= validSamples) ? buf[static_cast<size_t>((writePos - di - 1) & mask)] : 0.0f;
+                y2  = (di + 2 <= validSamples) ? buf[static_cast<size_t>((writePos - di - 2) & mask)] : 0.0f;
+            }
 
             const float c0 = y0;
             const float c1 = 0.5f * (y1 - ym1);

@@ -110,6 +110,8 @@ public:
         dampLpL = dampLpR = 0.0f;
         lfoCos = 1.0f;
         lfoSin = 0.0f;
+        prevTapGainL.fill(0.0f);
+        prevTapGainR.fill(0.0f);
         initialized = false;
     }
 
@@ -124,6 +126,7 @@ public:
         const float targetMod     = std::clamp(params.modDepthNorm, 0.0f, 1.0f);
         const float targetSize    = std::clamp(params.sizeNorm, 0.0f, 1.0f);
 
+        const bool wasInitialized = initialized;
         if (! initialized)
         {
             curGateSec  = targetGateSec;
@@ -151,21 +154,24 @@ public:
         const float dampHz    = std::min(srF * 0.44f, 18000.0f * std::pow(2200.0f / 18000.0f, curDampNorm));
         const float dampAlpha = std::exp(-static_cast<float>(kTwoPi * dampHz / sr));
 
-        // Precompute smooth tap gate weights & active tap count once per sub-block (1.33 ms)
-        // Notice: taper ends at `curGateSec - 0.022s` so including the 22 ms FIR diffuser burst,
+        // Predict end-of-sub-block gate/size for smooth per-sample linear tap gain interpolation
+        // (eliminates 64-sample staircase clicks during fast gate/size sweeps!)
+        const float nF = static_cast<float>(std::max(1, numSamples));
+        const float endGateSec  = curGateSec  + (1.0f - std::pow(1.0f - gateSmoothCoeff, nF)) * (targetGateSec - curGateSec);
+        const float endSizeNorm = curSizeNorm + (1.0f - std::pow(1.0f - sizeSmoothCoeff, nF)) * (targetSize    - curSizeNorm);
+
+        // Taper ends at `endGateSec - 0.018s` so including the ~20 ms FIR diffuser burst,
         // the total response stays flat across 0.05 .. (gateSec - 0.02 s) and drops > 30 dB well inside 80 ms!
-        const float effectiveGateEnd = std::max(0.055f, curGateSec - 0.018f);
+        const float effectiveGateEnd = std::max(0.055f, endGateSec - 0.018f);
         const float cutoffStart      = std::max(0.020f, effectiveGateEnd - kCutoffSec);
         const float invCutoffSpan    = 1.0f / std::max(0.005f, effectiveGateEnd - cutoffStart);
 
-        std::array<float, kNumTaps> effGainL {};
-        std::array<float, kNumTaps> effGainR {};
-        std::array<int,   kNumTaps> activeIdx {};
-        int numActive = 0;
+        std::array<float, kNumTaps> nextGainL {};
+        std::array<float, kNumTaps> nextGainR {};
         float energySum = 0.0f;
 
         // Size gently tilts envelope shape: low size = punchier front, high size = fuller reverse-bloom plateau
-        const float bloomTilt = (curSizeNorm - 0.5f) * 0.45f; // -0.22 .. +0.22
+        const float bloomTilt = (endSizeNorm - 0.5f) * 0.45f; // -0.22 .. +0.22
 
         for (int k = 0; k < kNumTaps; ++k)
         {
@@ -184,13 +190,44 @@ public:
             const float shape   = std::clamp(1.0f + bloomTilt * (posNorm - 0.5f), 0.70f, 1.35f);
             const float w       = env * shape;
 
-            effGainL[ku] = tapWeightL[ku] * w;
-            effGainR[ku] = tapWeightR[ku] * w;
-            energySum   += 0.5f * (effGainL[ku] * effGainL[ku] + effGainR[ku] * effGainR[ku]);
-            activeIdx[static_cast<size_t>(numActive++)] = k;
+            nextGainL[ku] = tapWeightL[ku] * w;
+            nextGainR[ku] = tapWeightR[ku] * w;
+            energySum    += 0.5f * (nextGainL[ku] * nextGainL[ku] + nextGainR[ku] * nextGainR[ku]);
         }
 
         const float normScale = 0.58f / std::sqrt(std::max(1.0f, energySum));
+        for (int k = 0; k < kNumTaps; ++k)
+        {
+            const size_t ku = static_cast<size_t>(k);
+            nextGainL[ku] *= normScale;
+            nextGainR[ku] *= normScale;
+        }
+
+        if (! wasInitialized)
+        {
+            prevTapGainL = nextGainL;
+            prevTapGainR = nextGainR;
+        }
+
+        std::array<int, kNumTaps> activeIdx {};
+        std::array<float, kNumTaps> stepGainL {};
+        std::array<float, kNumTaps> stepGainR {};
+        int numActive = 0;
+        const float invN = 1.0f / nF;
+
+        for (int k = 0; k < kNumTaps; ++k)
+        {
+            const size_t ku = static_cast<size_t>(k);
+            const bool active = (prevTapGainL[ku] != 0.0f || nextGainL[ku] != 0.0f
+                              || prevTapGainR[ku] != 0.0f || nextGainR[ku] != 0.0f);
+            if (active)
+            {
+                stepGainL[ku] = (nextGainL[ku] - prevTapGainL[ku]) * invN;
+                stepGainR[ku] = (nextGainR[ku] - prevTapGainR[ku]) * invN;
+                activeIdx[static_cast<size_t>(numActive++)] = k;
+            }
+        }
+
         const float maxModSamp = curModNorm * 0.00055f * srF;
 
         for (int i = 0; i < numSamples; ++i)
@@ -235,7 +272,7 @@ public:
             tapLineL.write(dampLpL);
             tapLineR.write(dampLpR);
 
-            // --- Stage B: Dense Multi-Tap FIR Plateau Sum ---
+            // --- Stage B: Dense Multi-Tap FIR Plateau Sum (per-sample interpolated tap weights) ---
             float sumL = 0.0f;
             float sumR = 0.0f;
             const float modOffA = ns * maxModSamp;
@@ -244,17 +281,23 @@ public:
             for (int idx = 0; idx < numActive; ++idx)
             {
                 const size_t ku = static_cast<size_t>(activeIdx[static_cast<size_t>(idx)]);
+                prevTapGainL[ku] += stepGainL[ku];
+                prevTapGainR[ku] += stepGainR[ku];
                 const float d = tapBaseSamples[ku] + ((ku & 1) ? modOffA : modOffB);
                 const float sL = tapLineL.readLin(d);
                 const float sR = tapLineR.readLin(d);
                 // Mono-compatible stereo cross-projection (IACC ~ +0.30, < 2 dB mono fold drop)
-                sumL += (0.86f * sL + 0.24f * sR) * effGainL[ku];
-                sumR += (0.24f * sL + 0.86f * sR) * effGainR[ku];
+                sumL += (0.86f * sL + 0.24f * sR) * prevTapGainL[ku];
+                sumR += (0.24f * sL + 0.86f * sR) * prevTapGainR[ku];
             }
 
-            outL[i] = sumL * normScale;
-            outR[i] = sumR * normScale;
+            outL[i] = sumL;
+            outR[i] = sumR;
         }
+
+        // Snap end-of-block tap gains to exact target to prevent floating-point drift
+        prevTapGainL = nextGainL;
+        prevTapGainR = nextGainR;
     }
 
 private:
@@ -283,6 +326,7 @@ private:
         std::vector<float> buf;
         int mask = 0;
         int writePos = 0;
+        int validSamples = 0;
 
         void allocate(int minSamples)
         {
@@ -292,23 +336,29 @@ private:
             buf.assign(static_cast<size_t>(cap), 0.0f);
             mask = cap - 1;
             writePos = 0;
+            validSamples = 0;
         }
 
+        // O(1) bounded real-time clear (< 0.1 us even at 192 kHz)
         void clear() noexcept
         {
-            std::fill(buf.begin(), buf.end(), 0.0f);
             writePos = 0;
+            validSamples = 0;
         }
 
         inline void write(float x) noexcept
         {
             buf[static_cast<size_t>(writePos)] = x;
             writePos = (writePos + 1) & mask;
+            if (validSamples <= mask)
+                ++validSamples;
         }
 
         [[nodiscard]] inline float readInt(int delaySamples) const noexcept
         {
             const int d = std::clamp(delaySamples, 1, mask - 2);
+            if (validSamples <= mask && d > validSamples)
+                return 0.0f;
             return buf[static_cast<size_t>((writePos - d) & mask)];
         }
 
@@ -317,8 +367,14 @@ private:
             const float d = std::clamp(delaySamples, 1.0f, static_cast<float>(mask - 3));
             const int di = static_cast<int>(d);
             const float f = d - static_cast<float>(di);
-            const float y0 = buf[static_cast<size_t>((writePos - di)     & mask)];
-            const float y1 = buf[static_cast<size_t>((writePos - di - 1) & mask)];
+            if (validSamples > mask)
+            {
+                const float y0 = buf[static_cast<size_t>((writePos - di)     & mask)];
+                const float y1 = buf[static_cast<size_t>((writePos - di - 1) & mask)];
+                return y0 + f * (y1 - y0);
+            }
+            const float y0 = (di     <= validSamples) ? buf[static_cast<size_t>((writePos - di)     & mask)] : 0.0f;
+            const float y1 = (di + 1 <= validSamples) ? buf[static_cast<size_t>((writePos - di - 1) & mask)] : 0.0f;
             return y0 + f * (y1 - y0);
         }
     };
@@ -334,6 +390,8 @@ private:
     std::array<float, kNumTaps> tapBaseSamples {};
     std::array<float, kNumTaps> tapWeightL {};
     std::array<float, kNumTaps> tapWeightR {};
+    std::array<float, kNumTaps> prevTapGainL {};
+    std::array<float, kNumTaps> prevTapGainR {};
 
     float dampLpL = 0.0f, dampLpR = 0.0f;
     float lfoCos = 1.0f, lfoSin = 0.0f;

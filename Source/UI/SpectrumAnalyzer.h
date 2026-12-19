@@ -10,35 +10,20 @@
 namespace redemption::ui
 {
 
-// UI-thread-only 2048-point radix-2 FFT spectrum analyzer consuming from LockFreeSpectrumFifo.
-// Produces smoothed log-frequency magnitude curves (-72 dB .. 0 dB) for Dry and Wet signals.
+// UI-thread-only adaptive radix-2 FFT spectrum analyzer consuming from LockFreeSpectrumFifo.
+// Automatically adapts FFT length by sample rate (2048 @ <=48k, 4096 @ 88.2/96k, 8192 @ 176.4/192k)
+// to keep ~23.4 Hz bin resolution at all sample rates, with fractional-bin low-frequency interpolation.
+// Produces smoothed log-frequency magnitude curves (-72 dB .. +4 dB) for Dry and Wet signals.
 class LiveSpectrumAnalyzer final
 {
 public:
-    static constexpr int kFftOrder   = 11;
-    static constexpr int kFftSize    = 1 << kFftOrder; // 2048
-    static constexpr int kHalfBins   = kFftSize / 2;
-    static constexpr int kDisplayPts = 128;
+    static constexpr int kMaxFftOrder = 13;
+    static constexpr int kMaxFftSize  = 1 << kMaxFftOrder; // 8192
+    static constexpr int kDisplayPts  = 128;
 
     LiveSpectrumAnalyzer()
     {
-        constexpr double kTwoPi = 6.28318530717958647692;
-        for (int i = 0; i < kFftSize; ++i)
-            hannWindow[static_cast<size_t>(i)] = static_cast<float>(0.5 * (1.0 - std::cos(kTwoPi * i / (kFftSize - 1))));
-
-        // Precompute bit-reversal indices
-        for (int i = 0; i < kFftSize; ++i)
-        {
-            int x = i;
-            int rev = 0;
-            for (int b = 0; b < kFftOrder; ++b)
-            {
-                rev = (rev << 1) | (x & 1);
-                x >>= 1;
-            }
-            bitRev[static_cast<size_t>(i)] = rev;
-        }
-
+        configureForOrder(11);
         reset();
     }
 
@@ -52,9 +37,16 @@ public:
         hasRecentAudio = false;
     }
 
+    [[nodiscard]] int getActiveFftSize() const noexcept { return activeFftSize; }
+
     // Pull new samples from LockFreeSpectrumFifo and update smoothed display dB curves.
     void updateFromFifo(redemption::dsp::LockFreeSpectrumFifo& fifo, double sampleRate) noexcept
     {
+        const double sr = sampleRate > 0.0 ? sampleRate : 48000.0;
+        const int targetOrder = (sr >= 176400.0) ? 13 : ((sr >= 88200.0) ? 12 : 11);
+        if (targetOrder != activeFftOrder)
+            configureForOrder(targetOrder);
+
         std::array<float, 2048> tmpDry {};
         std::array<float, 2048> tmpWet {};
         int totalPopped = 0;
@@ -69,12 +61,10 @@ public:
             {
                 dryHistory[static_cast<size_t>(writePos)] = tmpDry[static_cast<size_t>(i)];
                 wetHistory[static_cast<size_t>(writePos)] = tmpWet[static_cast<size_t>(i)];
-                writePos = (writePos + 1) & (kFftSize - 1);
+                writePos = (writePos + 1) & (kMaxFftSize - 1);
             }
             totalPopped += n;
         }
-
-        const double sr = sampleRate > 0.0 ? sampleRate : 48000.0;
 
         if (totalPopped > 0)
         {
@@ -108,9 +98,31 @@ public:
     [[nodiscard]] const std::array<float, kDisplayPts>& getWetDb() const noexcept { return wetSmoothedDb; }
 
 private:
-    void runRadix2Fft(std::array<std::complex<float>, kFftSize>& data) const noexcept
+    void configureForOrder(int order) noexcept
     {
-        for (int i = 0; i < kFftSize; ++i)
+        activeFftOrder = std::clamp(order, 11, kMaxFftOrder);
+        activeFftSize  = 1 << activeFftOrder;
+
+        constexpr double kTwoPi = 6.28318530717958647692;
+        for (int i = 0; i < activeFftSize; ++i)
+            hannWindow[static_cast<size_t>(i)] = static_cast<float>(0.5 * (1.0 - std::cos(kTwoPi * i / (activeFftSize - 1))));
+
+        for (int i = 0; i < activeFftSize; ++i)
+        {
+            int x = i;
+            int rev = 0;
+            for (int b = 0; b < activeFftOrder; ++b)
+            {
+                rev = (rev << 1) | (x & 1);
+                x >>= 1;
+            }
+            bitRev[static_cast<size_t>(i)] = rev;
+        }
+    }
+
+    void runRadix2Fft(std::array<std::complex<float>, kMaxFftSize>& data, int fftSize) const noexcept
+    {
+        for (int i = 0; i < fftSize; ++i)
         {
             const int j = bitRev[static_cast<size_t>(i)];
             if (i < j)
@@ -118,13 +130,13 @@ private:
         }
 
         constexpr float kPi = 3.14159265358979323846f;
-        for (int len = 2; len <= kFftSize; len <<= 1)
+        for (int len = 2; len <= fftSize; len <<= 1)
         {
             const float ang = -2.0f * kPi / static_cast<float>(len);
             const std::complex<float> wlen(std::cos(ang), std::sin(ang));
             const int half = len >> 1;
 
-            for (int i = 0; i < kFftSize; i += len)
+            for (int i = 0; i < fftSize; i += len)
             {
                 std::complex<float> w(1.0f, 0.0f);
                 for (int j = 0; j < half; ++j)
@@ -139,24 +151,34 @@ private:
         }
     }
 
-    void computeSpectrum(const std::array<float, kFftSize>& ring,
+    void computeSpectrum(const std::array<float, kMaxFftSize>& ring,
                          std::array<float, kDisplayPts>& outDb,
                          double sr) noexcept
     {
-        for (int i = 0; i < kFftSize; ++i)
+        const int N = activeFftSize;
+        const int halfBins = N / 2;
+        const int startPos = (writePos - N) & (kMaxFftSize - 1);
+
+        for (int i = 0; i < N; ++i)
         {
-            const int srcIdx = (writePos + i) & (kFftSize - 1);
+            const int srcIdx = (startPos + i) & (kMaxFftSize - 1);
             const float windowed = ring[static_cast<size_t>(srcIdx)] * hannWindow[static_cast<size_t>(i)];
             fftWork[static_cast<size_t>(i)] = std::complex<float>(windowed, 0.0f);
         }
 
-        runRadix2Fft(fftWork);
+        runRadix2Fft(fftWork, N);
 
         // Normalize for Hann coherent gain (sum(hann)/2 ~= N/4)
-        const float invNorm = 4.0f / static_cast<float>(kFftSize);
-        const float binHz   = static_cast<float>(sr) / static_cast<float>(kFftSize);
+        const float invNorm = 4.0f / static_cast<float>(N);
+        const float binHz   = static_cast<float>(sr) / static_cast<float>(N);
 
-        // Map to log-spaced 20 Hz .. 20 kHz points with +3 dB/oct gentle tilt visual readability
+        auto binMag = [&](int b) noexcept -> float {
+            const int safeB = std::clamp(b, 0, halfBins - 1);
+            const auto& c = fftWork[static_cast<size_t>(safeB)];
+            return std::sqrt(c.real() * c.real() + c.imag() * c.imag()) * invNorm;
+        };
+
+        // Map to log-spaced 20 Hz .. 20 kHz points with +1.5 dB/oct tilt + 8.0 dB display headroom alignment
         for (int i = 0; i < kDisplayPts; ++i)
         {
             const float norm0 = static_cast<float>(i) / static_cast<float>(kDisplayPts - 1);
@@ -164,31 +186,42 @@ private:
             const float f0    = 20.0f * std::pow(10.0f, 3.0f * norm0);
             const float f1    = 20.0f * std::pow(10.0f, 3.0f * norm1);
 
-            const int b0 = std::clamp(static_cast<int>(std::floor(f0 / binHz)), 1, kHalfBins - 1);
-            const int b1 = std::clamp(static_cast<int>(std::ceil(f1  / binHz)), b0, kHalfBins - 1);
-
-            float maxMag = 0.0f;
-            for (int b = b0; b <= b1; ++b)
+            float magVal = 0.0f;
+            if ((f1 - f0) < binHz)
             {
-                const auto& c = fftWork[static_cast<size_t>(b)];
-                const float mag = std::sqrt(c.real() * c.real() + c.imag() * c.imag()) * invNorm;
-                if (mag > maxMag)
-                    maxMag = mag;
+                // Sub-bin low-frequency interpolation prevents flat staircasing below ~150 Hz
+                const float fMid   = 0.5f * (f0 + f1);
+                const float fBin   = std::clamp(fMid / binHz, 0.5f, static_cast<float>(halfBins - 2));
+                const int   bi     = static_cast<int>(std::floor(fBin));
+                const float frac   = fBin - static_cast<float>(bi);
+                const float m0     = (bi <= 0) ? (binMag(1) * 0.7f) : binMag(bi);
+                const float m1     = binMag(bi + 1);
+                magVal = m0 + frac * (m1 - m0);
+            }
+            else
+            {
+                const int b0 = std::clamp(static_cast<int>(std::floor(f0 / binHz)), 1, halfBins - 1);
+                const int b1 = std::clamp(static_cast<int>(std::ceil(f1  / binHz)), b0, halfBins - 1);
+                for (int b = b0; b <= b1; ++b)
+                    magVal = std::max(magVal, binMag(b));
             }
 
-            // Gentle +1.5 dB/oct tilt centered at 1 kHz so pink-like music balances cleanly on display
+            // Gentle +1.5 dB/oct tilt centered at 1 kHz (+ 8.0 dB visual floor alignment)
             const float tiltDb = 1.5f * std::log2(std::max(f0, 20.0f) / 1000.0f);
-            const float db = 20.0f * std::log10(std::max(maxMag, 1.0e-5f)) + tiltDb + 8.0f;
+            const float db = 20.0f * std::log10(std::max(magVal, 1.0e-5f)) + tiltDb + 8.0f;
             outDb[static_cast<size_t>(i)] = std::clamp(db, -72.0f, 4.0f);
         }
     }
 
-    std::array<float, kFftSize> hannWindow {};
-    std::array<int, kFftSize> bitRev {};
-    std::array<std::complex<float>, kFftSize> fftWork {};
+    int activeFftOrder = 11;
+    int activeFftSize  = 2048;
 
-    std::array<float, kFftSize> dryHistory {};
-    std::array<float, kFftSize> wetHistory {};
+    std::array<float, kMaxFftSize> hannWindow {};
+    std::array<int, kMaxFftSize> bitRev {};
+    std::array<std::complex<float>, kMaxFftSize> fftWork {};
+
+    std::array<float, kMaxFftSize> dryHistory {};
+    std::array<float, kMaxFftSize> wetHistory {};
     int writePos = 0;
     bool hasRecentAudio = false;
 

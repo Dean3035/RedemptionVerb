@@ -71,6 +71,7 @@ public:
         if (fdnSlotB      != nullptr) fdnSlotB->reset();
         if (shimmerEngine != nullptr) shimmerEngine->reset();
         if (nonlinEngine  != nullptr) nonlinEngine->reset();
+        plateClean = fdnAClean = fdnBClean = shimmerClean = nonlinClean = true;
 
         activeMode     = 0;
         outgoingMode   = -1;
@@ -120,6 +121,8 @@ public:
         {
             if (targetMode != activeMode)
                 pendingMode = targetMode;
+            else
+                pendingMode = -1;
         }
 
         // Rising-edge latch for freeze after a mode switch, AND auto-clear freeze in Nonlin mode
@@ -150,6 +153,7 @@ public:
 
         if (! fading || outgoingEngine == nullptr || outgoingEngine == activeEngine)
         {
+            markEngineDirty(activeEngine);
             activeEngine->processSubBlock(inL, inR, outL, outR, numSamples, effectiveParams);
             if (std::abs(gainActive - 1.0f) > 1.0e-5f)
             {
@@ -166,6 +170,8 @@ public:
         const float gainOld = dbToLinear(modeMakeupGainDb[static_cast<size_t>(outgoingMode)]
                                          + outgoingEngine->getMakeupGainDb());
 
+        markEngineDirty(activeEngine);
+        markEngineDirty(outgoingEngine);
         activeEngine->processSubBlock(inL, inR, bufNewL.data(), bufNewR.data(), numSamples, effectiveParams);
         outgoingEngine->processSubBlock(inL, inR, bufOldL.data(), bufOldR.data(), numSamples, effectiveParams);
 
@@ -187,9 +193,9 @@ public:
 
         if (fadePos >= fadeLengthSamples)
         {
-            // Synchronously zero outgoing engine within bounded < 50 us budget before slot reuse
+            // O(1) bounded clear (< 1 us even at 192 kHz) of outgoing engine before slot reuse
             if (outgoingEngine != activeEngine)
-                outgoingEngine->reset();
+                resetEngineIfDirty(outgoingEngine);
 
             outgoingEngine = nullptr;
             outgoingMode   = -1;
@@ -215,12 +221,47 @@ private:
         return std::pow(10.0f, db * 0.05f);
     }
 
+    void markEngineDirty(IReverbEngine* eng) noexcept
+    {
+        if (eng == plateEngine)        plateClean   = false;
+        else if (eng == fdnSlotA)      fdnAClean    = false;
+        else if (eng == fdnSlotB)      fdnBClean    = false;
+        else if (eng == shimmerEngine) shimmerClean = false;
+        else if (eng == nonlinEngine)  nonlinClean  = false;
+    }
+
+    void resetEngineIfDirty(IReverbEngine* eng) noexcept
+    {
+        if (eng == nullptr)
+            return;
+        if (eng == plateEngine)
+        {
+            if (! plateClean) { plateEngine->reset(); plateClean = true; }
+        }
+        else if (eng == fdnSlotA)
+        {
+            if (! fdnAClean) { fdnSlotA->reset(); fdnAClean = true; }
+        }
+        else if (eng == fdnSlotB)
+        {
+            if (! fdnBClean) { fdnSlotB->reset(); fdnBClean = true; }
+        }
+        else if (eng == shimmerEngine)
+        {
+            if (! shimmerClean) { shimmerEngine->reset(); shimmerClean = true; }
+        }
+        else if (eng == nonlinEngine)
+        {
+            if (! nonlinClean) { nonlinEngine->reset(); nonlinClean = true; }
+        }
+    }
+
     [[nodiscard]] IReverbEngine* acquireFreshEngineForMode(int targetMode, IReverbEngine* busyEngine) noexcept
     {
         if (targetMode == static_cast<int>(ReverbMode::Plate))
         {
             if (plateEngine != nullptr && plateEngine != busyEngine)
-                plateEngine->reset();
+                resetEngineIfDirty(plateEngine);
             return plateEngine;
         }
 
@@ -232,7 +273,7 @@ private:
             if (chosen != nullptr)
             {
                 chosen->setSpacePreset(makeFdnSpacePreset(targetMode));
-                chosen->reset();
+                resetEngineIfDirty(chosen);
             }
             return chosen;
         }
@@ -240,14 +281,14 @@ private:
         if (targetMode == static_cast<int>(ReverbMode::Shimmer) && shimmerEngine != nullptr)
         {
             if (shimmerEngine != busyEngine)
-                shimmerEngine->reset();
+                resetEngineIfDirty(shimmerEngine);
             return shimmerEngine;
         }
 
         if (targetMode == static_cast<int>(ReverbMode::Nonlin) && nonlinEngine != nullptr)
         {
             if (nonlinEngine != busyEngine)
-                nonlinEngine->reset();
+                resetEngineIfDirty(nonlinEngine);
             return nonlinEngine;
         }
 
@@ -295,6 +336,12 @@ private:
     bool fading      = false;
     bool initialized = false;
     int  fadePos     = 0;
+
+    bool plateClean   = true;
+    bool fdnAClean    = true;
+    bool fdnBClean    = true;
+    bool shimmerClean = true;
+    bool nonlinClean  = true;
 
     bool freezeRisingEdgeLatch = false;
     std::atomic<bool> pendingFreezeReset { false };

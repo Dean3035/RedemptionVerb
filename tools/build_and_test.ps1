@@ -230,10 +230,20 @@ if (-not $testExe) {
 Write-Host "[Artefact] VST3  : $builtVst3"
 Write-Host "[Artefact] Tests : $testExe"
 
-# 3. Run Offline C++ DSP Unit Tests
+# 3. Run Offline C++ DSP Unit Tests (purge stale WAVs for current stage first to prevent zombie-file false positives!)
 Write-Host ""
 Write-Host "[Step 3/4] Running RedemptionVerbTests.exe --stage $Stage ..."
 New-Item -ItemType Directory -Force -Path $qaOutDir | Out-Null
+$stagePrefixMap = @{
+    "phase0" = "phase0_*.wav"
+    "v0.1"   = "v01_*.wav"
+    "v0.2"   = "v02_*.wav"
+    "v0.3"   = "v03_*.wav"
+    "v1.0"   = "v10_*.wav"
+}
+if ($stagePrefixMap.ContainsKey($Stage)) {
+    Get-ChildItem -Path $qaOutDir -Filter $stagePrefixMap[$Stage] -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+}
 & $testExe --stage $Stage --out-dir $qaOutDir
 if ($LASTEXITCODE -ne 0) {
     throw "RedemptionVerbTests.exe failed with exit code $LASTEXITCODE"

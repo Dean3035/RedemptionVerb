@@ -38,14 +38,10 @@ public:
 
     void reset() noexcept
     {
-        warmLpL = warmLpR = 0.0f;
-        warmDcX1L = warmDcY1L = warmDcX1R = warmDcY1R = 0.0f;
-
-        vPreIc1L = vPreIc2L = vPreIc1R = vPreIc2R = 0.0f;
-        vPostIc1L = vPostIc2L = vPostIc1R = vPostIc2R = 0.0f;
-        vHoldL = vHoldR = 0.0f;
-        vClockPhase = 0.0f;
-        rngState = 0x12345678u;
+        resetWarmState();
+        resetVintageState();
+        warmWasActive = false;
+        vintWasActive = false;
 
         wClean = 0.0f;
         wWarm  = 1.0f;
@@ -72,10 +68,22 @@ public:
 
         // Fast bypass when settled on Clean
         if (targetMode == 0 && wClean >= 0.9999f && wWarm <= 1e-5f && wVint <= 1e-5f)
+        {
+            if (warmWasActive) { resetWarmState(); warmWasActive = false; }
+            if (vintWasActive) { resetVintageState(); vintWasActive = false; }
             return;
+        }
 
         const bool runWarm = (tWarm > 0.0f || wWarm > 1e-5f);
         const bool runVint = (tVint > 0.0f || wVint > 1e-5f);
+
+        // Clear dormant branch filter/hold states before re-activation (eliminates stale clicks/bleed)
+        if (runWarm && ! warmWasActive)
+            resetWarmState();
+        if (runVint && ! vintWasActive)
+            resetVintageState();
+        warmWasActive = runWarm;
+        vintWasActive = runVint;
 
         constexpr float kButterK = 1.4142135623730951f;
         const float g  = vintageLpG;
@@ -168,12 +176,32 @@ public:
                 }
             }
 
-            chL[i] = wClean * inL + wWarm * warmOutL + wVint * vintOutL;
-            chR[i] = wClean * inR + wWarm * warmOutR + wVint * vintOutR;
+            // Normalize blend weights so rapid 3-way switches never dip below unity (fixes -6 dB sag)
+            const float wSum = wClean + wWarm + wVint;
+            const float invW = (wSum > 1.0e-5f) ? (1.0f / wSum) : 1.0f;
+            chL[i] = (wClean * inL + wWarm * warmOutL + wVint * vintOutL) * invW;
+            chR[i] = (wClean * inR + wWarm * warmOutR + wVint * vintOutR) * invW;
         }
+
+        if (wWarm <= 1.0e-5f && tWarm == 0.0f) { resetWarmState(); warmWasActive = false; }
+        if (wVint <= 1.0e-5f && tVint == 0.0f) { resetVintageState(); vintWasActive = false; }
     }
 
 private:
+    void resetWarmState() noexcept
+    {
+        warmLpL = warmLpR = 0.0f;
+        warmDcX1L = warmDcY1L = warmDcX1R = warmDcY1R = 0.0f;
+    }
+
+    void resetVintageState() noexcept
+    {
+        vPreIc1L = vPreIc2L = vPreIc1R = vPreIc2R = 0.0f;
+        vPostIc1L = vPostIc2L = vPostIc1R = vPostIc2R = 0.0f;
+        vHoldL = vHoldR = 0.0f;
+        vClockPhase = 0.0f;
+        rngState = 0x12345678u;
+    }
     static inline float moveToward(float current, float target, float step) noexcept
     {
         if (current < target) return std::min(target, current + step);
@@ -196,6 +224,8 @@ private:
     bool initialized = false;
 
     float wClean = 0.0f, wWarm = 1.0f, wVint = 0.0f;
+    bool warmWasActive = false;
+    bool vintWasActive = false;
 
     float warmShelfAlpha = 0.3f;
     float warmDcAlpha    = 0.998f;

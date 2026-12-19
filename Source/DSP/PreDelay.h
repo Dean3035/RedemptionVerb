@@ -112,6 +112,10 @@ public:
                 pendingDelaySamples = clampedSamples;
                 hasPending = true;
             }
+            else
+            {
+                hasPending = false;
+            }
         }
     }
 

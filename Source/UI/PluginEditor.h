@@ -26,10 +26,16 @@ public:
     void applyUiScale(float newScale, bool persistToDisk = true);
     [[nodiscard]] float getCurrentUiScale() const noexcept { return currentUiScale; }
 
-    // Headless QA helpers for verifying 1D EQ horizontal drag & contextual mode states across zoom scales
+    // Headless QA helpers for verifying 1D EQ horizontal drag, inline keyboard numeric entry, live FIFO/FFT & contextual mode states
     [[nodiscard]] juce::Rectangle<int> getEqPlotLogicalBounds() const noexcept { return eqPlotBounds; }
     bool simulateEqHorizontalDragForTest(bool isLowCut, float targetHz, float verticalJitterPx);
-    [[nodiscard]] bool isFreezeControlEnabledForTest() const noexcept { return freezeButton.isEnabled(); }
+    bool simulateTypedKnobInputForTest(const char* paramId, const juce::String& text);
+    void simulateColorButtonClickForTest(int colorIdx);
+    void simulateMenuParamChangeForTest(const char* paramId, float denormVal);
+    bool simulatePreDelayDragWhileSyncedForTest(float newMs);
+    [[nodiscard]] double getPreDelayVisualPropForTest() noexcept;
+    void runTelemetryRefreshForTest();
+    [[nodiscard]] const redemption::ui::LiveSpectrumAnalyzer& getSpectrumAnalyzerForTest() const noexcept { return spectrumAnalyzer; }
     [[nodiscard]] bool isBassMultControlEnabledForTest() const noexcept { return bassMultKnob != nullptr && bassMultKnob->getSlider().isEnabled(); }
 
 private:
@@ -38,6 +44,16 @@ private:
         None = 0,
         LowCut,
         HighCut
+    };
+
+    enum class VizHoverZone
+    {
+        None = 0,
+        EqCanvas,
+        TailShape,
+        ClipLed,
+        DuckMeter,
+        PhaseMeter
     };
 
     class ContentCanvas final : public juce::Component
@@ -62,24 +78,36 @@ private:
     };
 
     void timerCallback() override;
+    void mouseUp(const juce::MouseEvent& e) override;
+    void updateTelemetryAndVisuals();
     void syncEditorVisibility();
     void setupControls();
     void syncUiFromProcessorState();
+    void setParamWithGesture(juce::RangedAudioParameter* param, float denormVal);
+    void disengagePreDelaySyncIfActive();
 
     void openModeMenu();
     void openZoomMenu();
     void openSyncMenu();
     void openShimmerPitchMenu();
+    void openSlopeMenu(bool isLowCut);
     void openPresetMenu();
+    void showHudPopupMenu(juce::Component& trigger,
+                          juce::PopupMenu& menu,
+                          int minWidth,
+                          bool preferDownwards,
+                          std::function<void(int)> onChosen);
     [[nodiscard]] juce::PopupMenu::Options makeHudMenuOptions(juce::Component& trigger,
                                                               int minWidth,
                                                               bool preferDownwards = true);
     void promptSaveUserPreset();
     void updatePreDelayDisplay();
+    void updateSlopeButtonsDisplay();
+    void updateBypassButtonDisplay();
     void updateContextualControls();
-    void updateFreezeButtonLabel();
     void setHoverHint(const juce::String& text);
     void clearHoverHint();
+    [[nodiscard]] juce::String buildTailShapeHoverSummary() const;
 
     // 1D Horizontal-Only EQ Drag Handlers (strictly ignores vertical mouse delta)
     [[nodiscard]] EqDragHandle hitTestEqHandle(juce::Point<float> logicalPos) const noexcept;
@@ -110,6 +138,7 @@ private:
     bool lastVisibleState = false;
 
     // Top HUD controls
+    juce::TextButton bypassButton;
     juce::TextButton modeButton;
     std::array<juce::TextButton, 3> colorButtons;
     juce::TextButton presetButton;
@@ -119,7 +148,7 @@ private:
     juce::TextButton mixLockButton;
     juce::TextButton zoomButton;
 
-    // Bottom interactive knobs & buttons
+    // Bottom interactive knobs (Symmetric 6-over-5 full-width deck)
     std::unique_ptr<redemption::ui::CyberKnobTile> decayKnob;
     std::unique_ptr<redemption::ui::CyberKnobTile> preDelayKnob;
     std::unique_ptr<redemption::ui::CyberKnobTile> sizeKnob;
@@ -134,10 +163,12 @@ private:
     std::unique_ptr<redemption::ui::CyberKnobTile> bassMultKnob;
     std::unique_ptr<redemption::ui::CyberKnobTile> shimmerAmountKnob;
 
+    // Sub-strip compact selector pills (anchored strictly beneath their own knob)
     juce::TextButton syncPillButton;
+    juce::TextButton lowCutSlopeButton;
+    juce::TextButton highCutSlopeButton;
     juce::TextButton shimmerPitchButton;
     juce::TextButton contextFlipButton;
-    juce::TextButton freezeButton;
 
     // Live APVTS attachments (destroyed before knobs/buttons via declaration order)
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
@@ -154,11 +185,15 @@ private:
     std::unique_ptr<SliderAttachment> widthAtt;
     std::unique_ptr<SliderAttachment> bassMultAtt;
     std::unique_ptr<SliderAttachment> shimmerAmountAtt;
-    std::unique_ptr<ButtonAttachment> freezeAtt;
+    std::unique_ptr<ButtonAttachment> bypassAtt;
 
     bool shimmerShowBassMult = false;
+    juce::Component* activePopupTrigger       = nullptr;
+    juce::Component* suppressNextClickTrigger = nullptr;
+    juce::uint32     suppressClickUntilMs     = 0;
     EqDragHandle hoveredEqHandle = EqDragHandle::None;
     EqDragHandle activeEqHandle  = EqDragHandle::None;
+    VizHoverZone hoveredVizZone  = VizHoverZone::None;
     juce::RangedAudioParameter* activeEqGestureParam = nullptr;
 
     juce::String activeHoverHint;
@@ -169,15 +204,28 @@ private:
     juce::Rectangle<int> eqPlotBounds;
     juce::Rectangle<int> timeZoneBounds;
     juce::Rectangle<int> meterZoneBounds;
+    juce::Rectangle<int> clipMeterBounds;
+    juce::Rectangle<int> duckMeterBounds;
+    juce::Rectangle<int> phaseMeterBounds;
     juce::Rectangle<int> deckBounds;
     juce::Rectangle<int> footerBounds;
+    int deckDividerY = 408;
 
-    // Smoothed live UI telemetry (fed strictly from lock-free processor atomics)
+    // Smoothed live UI telemetry & 18-column segmented LED bar tail visualizer state
+    static constexpr int kTailBarCount = 18;
     float displayOutPeak     = 0.0f;
     float displayDuckGrDb    = 0.0f;
     float displayCorrelation = 1.0f;
     float clipHoldIntensity  = 0.0f;
-    float animPhase          = 0.0f;
+
+    std::array<float, kTailBarCount> dryBarHistory {};
+    std::array<float, kTailBarCount> wetBarHistory {};
+    std::array<float, kTailBarCount> wetPeakHold   {};
+    float accumDryNorm      = 0.0f;
+    float accumWetNorm      = 0.0f;
+    int   barScrollCounter  = 0;
+    int   liveHoldFrames    = 0;
+    float previewPulsePhase = 0.24f; // sweeping light-wave phase [0..1) for idle LED bar preview
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(RedemptionVerbEditor)
 };

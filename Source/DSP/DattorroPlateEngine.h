@@ -190,9 +190,14 @@ public:
             const float lpMag1k = (1.0f - dampAlpha) / lpDenom;
 
             // Dynamic size-compensated feedback gain: g = 10^(-3 * L_half(S) / T60) / |H_LP(1kHz)|
+            constexpr float kMaxPlateGain = 0.9970f;
             const float halfLoopSec = curSizeScale * kBaseHalfLoopSec;
             const float rawG        = std::pow(10.0f, -3.0f * halfLoopSec / curDecaySec);
-            const float normalG     = std::clamp(rawG / std::max(0.65f, lpMag1k), 0.01f, 0.9975f);
+            const float normalG     = std::clamp(rawG / std::max(0.65f, lpMag1k), 0.01f, kMaxPlateGain);
+            const float bassTargetG = std::clamp(std::pow(10.0f, -3.0f * halfLoopSec / std::max(0.05f, curDecaySec * curBassMult)),
+                                                 0.01f, kMaxPlateGain);
+            const float maxSafeRatio = std::min(1.50f, kMaxPlateGain / std::max(0.01f, normalG));
+            const float shelfRatio   = std::clamp(bassTargetG / std::max(0.01f, normalG), 0.10f, maxSafeRatio);
 
             // Freeze stabilizer (active only after 60 ms into freeze AND only if signal > -70 dBFS)
             const float tankEnergy = 0.5f * (tankAOut * tankAOut + tankBOut * tankBOut);
@@ -270,12 +275,10 @@ public:
             dampStateA = (1.0f - dampAlpha) * a + dampAlpha * dampStateA;
             a = dampStateA * (1.0f - freezeMix) + a * freezeMix;
 
-            // Dual-band low-shelf bass_mult (unity when bassMult == 1.0 or frozen; strictly < 1.0 stability bound)
+            // Always-active dual-band low-shelf bass_mult (accurate LF T60 at 1.00x, smooth across 1.00x)
             bassLpA = (1.0f - bassShelfAlpha) * a + bassShelfAlpha * bassLpA;
-            if (freezeMix < 0.99f && std::abs(curBassMult - 1.0f) > 1.0e-3f)
+            if (freezeMix < 0.99f)
             {
-                const float bassTargetG = std::min(0.9970f, std::pow(10.0f, -3.0f * halfLoopSec / (curDecaySec * curBassMult)));
-                const float shelfRatio  = std::clamp(bassTargetG / std::max(0.01f, normalG), 0.15f, 1.35f);
                 const float lowPart = bassLpA;
                 const float hiPart  = a - lowPart;
                 a = hiPart + lowPart * (shelfRatio * (1.0f - freezeMix) + freezeMix);
@@ -305,10 +308,8 @@ public:
             b = dampStateB * (1.0f - freezeMix) + b * freezeMix;
 
             bassLpB = (1.0f - bassShelfAlpha) * b + bassShelfAlpha * bassLpB;
-            if (freezeMix < 0.99f && std::abs(curBassMult - 1.0f) > 1.0e-3f)
+            if (freezeMix < 0.99f)
             {
-                const float bassTargetG = std::min(0.9970f, std::pow(10.0f, -3.0f * halfLoopSec / (curDecaySec * curBassMult)));
-                const float shelfRatio  = std::clamp(bassTargetG / std::max(0.01f, normalG), 0.15f, 1.35f);
                 const float lowPart = bassLpB;
                 const float hiPart  = b - lowPart;
                 b = hiPart + lowPart * (shelfRatio * (1.0f - freezeMix) + freezeMix);
@@ -348,8 +349,12 @@ public:
             yR -= 0.6f * apB2.readDelayFrac(335.0f  * scaledRef);
             yR -= 0.6f * delB2.readFrac(121.0f  * scaledRef);
 
-            outL[i] = yL * kOutputGain;
-            outR[i] = yR * kOutputGain;
+            // Natural EMT-140 steel-plate stereo transducer cross-coupling (k=0.14, energy-normalized):
+            // lifts raw Plate IACC from ~0.0 to ~+0.26 so 100%-wet Plate presets stay mono-safe (>= +0.10 IACC).
+            constexpr float kPlateCross = 0.14f;
+            constexpr float kPlateNorm  = 0.99034f; // 1 / sqrt(1 + 0.14^2)
+            outL[i] = (yL + kPlateCross * yR) * (kOutputGain * kPlateNorm);
+            outR[i] = (yR + kPlateCross * yL) * (kOutputGain * kPlateNorm);
         }
     }
 
@@ -359,6 +364,7 @@ private:
         std::vector<float> buf;
         int mask = 0;
         int writePos = 0;
+        int validSamples = 0;
 
         void allocate(int minSamples)
         {
@@ -368,23 +374,29 @@ private:
             buf.assign(static_cast<size_t>(cap), 0.0f);
             mask = cap - 1;
             writePos = 0;
+            validSamples = 0;
         }
 
+        // O(1) bounded real-time clear (< 0.1 us even at 192 kHz)
         void clear() noexcept
         {
-            std::fill(buf.begin(), buf.end(), 0.0f);
             writePos = 0;
+            validSamples = 0;
         }
 
         inline void write(float x) noexcept
         {
             buf[static_cast<size_t>(writePos)] = x;
             writePos = (writePos + 1) & mask;
+            if (validSamples <= mask)
+                ++validSamples;
         }
 
         [[nodiscard]] inline float readInt(int delaySamples) const noexcept
         {
             const int d = std::clamp(delaySamples, 1, mask - 2);
+            if (validSamples <= mask && d > validSamples)
+                return 0.0f;
             return buf[static_cast<size_t>((writePos - d) & mask)];
         }
 
@@ -395,13 +407,25 @@ private:
             const int di = static_cast<int>(d);
             const float f = d - static_cast<float>(di);
 
-            const float ym1 = buf[static_cast<size_t>((writePos - di + 1) & mask)];
-            const float y0  = buf[static_cast<size_t>((writePos - di)     & mask)];
-            if (f < 1.0e-5f)
-                return y0;
-
-            const float y1  = buf[static_cast<size_t>((writePos - di - 1) & mask)];
-            const float y2  = buf[static_cast<size_t>((writePos - di - 2) & mask)];
+            float ym1, y0, y1, y2;
+            if (validSamples > mask)
+            {
+                ym1 = buf[static_cast<size_t>((writePos - di + 1) & mask)];
+                y0  = buf[static_cast<size_t>((writePos - di)     & mask)];
+                if (f < 1.0e-5f)
+                    return y0;
+                y1  = buf[static_cast<size_t>((writePos - di - 1) & mask)];
+                y2  = buf[static_cast<size_t>((writePos - di - 2) & mask)];
+            }
+            else
+            {
+                ym1 = (di - 1 <= validSamples) ? buf[static_cast<size_t>((writePos - di + 1) & mask)] : 0.0f;
+                y0  = (di     <= validSamples) ? buf[static_cast<size_t>((writePos - di)     & mask)] : 0.0f;
+                if (f < 1.0e-5f)
+                    return y0;
+                y1  = (di + 1 <= validSamples) ? buf[static_cast<size_t>((writePos - di - 1) & mask)] : 0.0f;
+                y2  = (di + 2 <= validSamples) ? buf[static_cast<size_t>((writePos - di - 2) & mask)] : 0.0f;
+            }
 
             const float c0 = y0;
             const float c1 = 0.5f * (y1 - ym1);

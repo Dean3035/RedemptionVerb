@@ -1,14 +1,14 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(RedemptionVerb VERSION 0.3.0 LANGUAGES C CXX)
+project(RedemptionVerb VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Keep JUCE 8 pinned and cached locally outside build/ so incremental builds and clean rebuilds stay fast
-include(FetchContent)
+# Keep JUCE 8 pinned and cached locally outside build/ so clean rebuilds stay offline & fast
 set(FETCHCONTENT_BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps" CACHE PATH "Local cache for FetchContent dependencies")
+include(FetchContent)
 if(EXISTS "${FETCHCONTENT_BASE_DIR}/juce-src/CMakeLists.txt")
     set(FETCHCONTENT_UPDATES_DISCONNECTED ON)
 endif()
@@ -83,7 +83,7 @@ target_compile_definitions(RedemptionVerb
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_DISPLAY_SPLASH_SCREEN=0
         REDEMPTION_VERB_VERSION_STRING="${PROJECT_VERSION}"
-        REDEMPTION_VERB_STAGE_LABEL="v0.3"
+        REDEMPTION_VERB_STAGE_LABEL="v1.0"
 )
 
 if(MSVC)

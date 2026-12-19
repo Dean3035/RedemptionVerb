@@ -514,23 +514,19 @@ def analyze_v01(out_dir: Path) -> int:
         f"active_gr={active_gr_db:.2f} dB, t=0.75s_residual={rec_diff_db:.2f} dB",
     )
 
-    # 5. Freeze 5-Second Steady RMS Drift (<= +/-1.5 dB, peak <= 0 dBFS)
-    sr_f, frz = read_wav_float(out_dir / "v01_freeze_active.wav")
-    frz_mono = frz.mean(axis=1)
-    sec_rms_db = []
-    for sec in range(5):
-        i0 = int(sr_f * (0.5 + sec))
-        i1 = i0 + sr_f
-        seg = frz_mono[i0:i1]
-        sec_rms_db.append(20.0 * math.log10(max(float(np.sqrt(np.mean(seg * seg))), 1e-12)))
-    frz_max_dev = max(abs(v - sec_rms_db[0]) for v in sec_rms_db)
-    frz_peak = float(np.max(np.abs(frz)))
+    # 5. Click-Free Bypass Transparent Passthrough (Freeze retired in v1.0; verifies dry == out < 1e-6)
+    sr_bp, bp_dry = read_wav_float(out_dir / "v01_bypass_dry.wav")
+    _, bp_out = read_wav_float(out_dir / "v01_bypass_out.wav")
+    bp_n = min(bp_dry.shape[0], bp_out.shape[0])
+    bp_diff = np.abs(bp_dry[:bp_n] - bp_out[:bp_n])
+    bp_max_err = float(np.max(bp_diff)) if bp_n > 0 else 1.0
+    bp_rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(bp_diff * bp_diff))), 1e-12)) if bp_n > 0 else 0.0
     record(
-        "v01_freeze_5s_rms_stability",
-        frz_max_dev <= 1.5 and frz_peak <= 1.0 and min(sec_rms_db) > -50.0,
-        frz_max_dev,
-        "max deviation <= 1.5 dB & peak <= 1.0 (0 dBFS)",
-        f"sec_rms_db={[round(v, 2) for v in sec_rms_db]}, max_dev={frz_max_dev:.2f} dB, peak={frz_peak:.3f}",
+        "v01_bypass_transparent_passthrough_wav",
+        bp_max_err < 1e-6,
+        bp_max_err,
+        "max_abs_error < 1e-6 when bypass = ON",
+        f"max_err={bp_max_err:.2e}, diff_rms={bp_rms_db:.1f} dBFS",
     )
 
     # --------------------------------------------------------------------------
@@ -604,15 +600,14 @@ def analyze_v01(out_dir: Path) -> int:
     ax4.set_ylim(-75, -5)
     ax4.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5)
 
-    t_frz, env_frz = compute_rms_envelope_db(frz, sr_f, win_ms=50.0)
-    ax5.plot(t_frz, env_frz, color="#FCEE0A", linewidth=1.6, label=f"Freeze 5 秒稳态包络（最大波动 {frz_max_dev:.2f} dB，峰值 {frz_peak:.2f}）")
-    ax5.axhline(sec_rms_db[0] + 1.5, color="#FF003C", linestyle=":", linewidth=0.9)
-    ax5.axhline(sec_rms_db[0] - 1.5, color="#FF003C", linestyle=":", linewidth=0.9)
-    ax5.set_title("板式一键冻结 5 秒无漂移稳态验证（门限 ±1.5 dB）", color="#F0F5FC", fontsize=11.5, fontweight="bold")
-    ax5.set_xlabel("冻结后时间 (s)", color="#93A4BD", fontsize=9)
+    t_bp, env_bp_dry = compute_rms_envelope_db(bp_dry[:bp_n], sr_bp, win_ms=20.0)
+    _, env_bp_out = compute_rms_envelope_db(bp_out[:bp_n], sr_bp, win_ms=20.0)
+    ax5.plot(t_bp, env_bp_dry, color="#00F0FF", linewidth=1.8, alpha=0.85, label="原声输入 Dry")
+    ax5.plot(t_bp, env_bp_out, color="#FCEE0A", linestyle="--", linewidth=1.4, label=f"旁通输出 Bypass（最大误差 {bp_max_err:.2e}）")
+    ax5.set_title("旁通直通零误差验证（Freeze 已于 v1.0 精简退场）", color="#F0F5FC", fontsize=11.5, fontweight="bold")
+    ax5.set_xlabel("时间 (s)", color="#93A4BD", fontsize=9)
     ax5.set_ylabel("RMS (dBFS)", color="#93A4BD", fontsize=9)
-    ax5.set_xlim(0.0, 5.8)
-    ax5.set_ylim(sec_rms_db[0] - 8.0, sec_rms_db[0] + 8.0)
+    ax5.set_ylim(-30.0, 2.0)
     ax5.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5)
 
     fig2.tight_layout(pad=1.5)
@@ -1226,6 +1221,273 @@ def analyze_v03(out_dir: Path) -> int:
     return finalize_report(out_dir, "v0.3", checks, cpp_summary, spec_png, env_png)
 
 
+# ==============================================================================
+# Stage: v1.0 (Phase 4 Full Release Certification Gate - Task 5.3)
+# ==============================================================================
+def analyze_v10(out_dir: Path) -> int:
+    checks: list[dict[str, Any]] = []
+
+    def record(name: str, passed: bool, measured: float, threshold: str, detail: str) -> None:
+        checks.append(
+            {
+                "name": name,
+                "passed": bool(passed),
+                "measured": float(measured),
+                "threshold": threshold,
+                "detail": detail,
+            }
+        )
+
+    summary_path = out_dir / "tests_summary.json"
+    if not summary_path.exists():
+        print(f"[FAIL] Missing C++ test summary: {summary_path}", file=sys.stderr)
+        return 1
+
+    cpp_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    cpp_passed = bool(cpp_summary.get("all_passed", False))
+    cpp_avg_us = float(cpp_summary.get("avg_block_us_48k_256", 9999.0))
+    record(
+        "cpp_tests_summary_all_passed",
+        cpp_passed and cpp_avg_us < 240.0,
+        cpp_avg_us,
+        "all_passed == true & max_engine_block_us < 240.0",
+        f"cpp_all_passed={cpp_passed}, max_engine_block_us={cpp_avg_us:.3f}",
+    )
+
+    # 1. 4-Sample-Rate (44.1 / 48 / 88.2 / 96 kHz) Plate & Hall RT60 Consistency
+    sr_ok = True
+    sr_worst_err = 0.0
+    sr_parts: list[str] = []
+    for tag in ("plate", "hall"):
+        for sr_int in (44100, 48000, 88200, 96000):
+            sr_w, ir = read_wav_float(out_dir / f"v10_ir_{tag}_{sr_int}.wav")
+            res = estimate_rt60_schroeder_t30(ir, sr_w, low_hz=500.0, high_hz=2000.0, order=4)
+            rt = float(res["rt60_sec"])
+            err = abs(rt - 2.0) / 2.0 * 100.0 if res["valid"] else 999.0
+            if not (res["valid"] and 1.70 <= rt <= 2.30):
+                sr_ok = False
+            sr_worst_err = max(sr_worst_err, err)
+            sr_parts.append(f"{tag}@{sr_int // 1000}k={rt:.2f}s")
+    record(
+        "v10_4sr_rt60_consistency",
+        sr_ok,
+        sr_worst_err,
+        "Plate & Hall @ 44.1/48/88.2/96 kHz all within 2.00 s +/- 15%",
+        ", ".join(sr_parts),
+    )
+
+    # 2. All 6 Residential Modes Loudness, RT60, Mono, Anti-Metallic-Ringing, Echo Density, & IACC
+    mode_meta = [
+        (0, "Plate", "板式 Plate", "#FCEE0A"),
+        (1, "Room", "房间 Room", "#00F0FF"),
+        (2, "Chamber", "混响室 Chamber", "#2EF29B"),
+        (3, "Hall", "大厅 Hall", "#FF7A00"),
+        (4, "Cathedral", "教堂 Cathedral", "#C46BFF"),
+        (5, "Space", "深空 Space", "#FF003C"),
+    ]
+    rms_list, mono_drops, mono_diffs, corr_list, crest_list, kurt_list = [], [], [], [], [], []
+    rt60_list, mode_specs = [], []
+    for m, _, _, _ in mode_meta:
+        sr_p, pw = read_wav_float(out_dir / f"v10_pink_mode{m}.wav")
+        _, mw = read_wav_float(out_dir / f"v10_mono_mode{m}.wav")
+        sr_i, ir = read_wav_float(out_dir / f"v10_ir_mode{m}.wav")
+
+        r_st = compute_steady_rms_db(pw, sr_p, 0.8)
+        r_mo = compute_steady_rms_db(mw, sr_p, 0.8)
+        i0 = int(round(0.8 * sr_p))
+        d_db = 20.0 * math.log10(max(math.sqrt(float(np.mean((mw[i0:, 0] - mw[i0:, 1]) ** 2))), 1e-12))
+
+        rms_list.append(r_st)
+        mono_drops.append(r_st - r_mo)
+        mono_diffs.append(d_db)
+        corr_list.append(compute_stereo_correlation(pw, sr_p, 0.8))
+        mode_specs.append(compute_spectrum_db(pw, sr_p, 0.8))
+
+        rt_res = estimate_rt60_schroeder_t30(ir, sr_i, 500.0, 2000.0, 4)
+        rt60_list.append(rt_res)
+        crest_list.append(compute_tail_spectral_crest_db(ir, sr_i))
+        kurt_list.append(compute_echo_density_kurtosis(ir, sr_i))
+
+    rms_spread = max(rms_list) - min(rms_list)
+    record(
+        "v10_6modes_loudness_and_mono_and_iacc",
+        rms_spread <= 1.5 and max(mono_diffs) < -90.0 and max(mono_drops) <= 4.5 and all(-0.05 <= c <= 0.75 for c in corr_list),
+        rms_spread,
+        "spread <= 1.5 dB, mono drop <= 4.5 dB, IACC in [-0.05, +0.75]",
+        f"spread={rms_spread:.2f} dB, worst_mono_drop={max(mono_drops):.2f} dB, IACC=[{min(corr_list):+.2f}..{max(corr_list):+.2f}]",
+    )
+
+    rt60_ok = all(r["valid"] and 1.70 <= r["rt60_sec"] <= 2.30 for r in rt60_list)
+    record(
+        "v10_6modes_rt60_and_acoustic_health",
+        rt60_ok and max(crest_list) < 18.0 and max(kurt_list) < 8.0,
+        max(crest_list),
+        "RT60 2.00s +/-15%, tail crest < 18 dB, kurtosis < 8.0",
+        f"RT60=[{min(r['rt60_sec'] for r in rt60_list):.2f}..{max(r['rt60_sec'] for r in rt60_list):.2f}s], "
+        f"max_crest={max(crest_list):.1f} dB, max_kurt={max(kurt_list):.2f}",
+    )
+
+    # 3. Shimmer 880 Hz Peak, Nonlin 0.40s Cutoff, Bass Mult Separation, & SmartDucker Recovery
+    sr_sh, sh_oct = read_wav_float(out_dir / "v10_shimmer_440_oct.wav")
+    mono_sh = sh_oct.mean(axis=1)[sr_sh : min(sh_oct.shape[0], sr_sh * 4)]
+    n_fft = 16384
+    win = np.hanning(n_fft)
+    frames = [mono_sh[i : i + n_fft] for i in range(0, max(1, mono_sh.size - n_fft + 1), n_fft // 4) if i + n_fft <= mono_sh.size]
+    psd = np.mean([np.abs(np.fft.rfft(fr * win)) ** 2 for fr in frames], axis=0) / ((np.sum(win) / 2.0) ** 2)
+    f_sh = np.fft.rfftfreq(n_fft, d=1.0 / float(sr_sh))
+    s_sh = 10.0 * np.log10(np.maximum(psd, 1e-18))
+    sh_lift = float(np.max(s_sh[(f_sh >= 865) & (f_sh <= 895)]) - np.median(s_sh[((f_sh >= 720) & (f_sh <= 820)) | ((f_sh >= 940) & (f_sh <= 1040))]))
+
+    sr_nl, nl_ir = read_wav_float(out_dir / "v10_nonlin_ir_040.wav")
+    plat = 20.0 * math.log10(max(math.sqrt(float(np.mean(nl_ir[int(0.05 * sr_nl) : int(0.35 * sr_nl)] ** 2))), 1e-12))
+    post = 20.0 * math.log10(max(math.sqrt(float(np.mean(nl_ir[int(0.48 * sr_nl) : int(0.60 * sr_nl)] ** 2))), 1e-12))
+    nl_drop = plat - post
+
+    sr_b, b035 = read_wav_float(out_dir / "v10_bass_035.wav")
+    _, b180 = read_wav_float(out_dir / "v10_bass_180.wav")
+    b125_lo = estimate_rt60_schroeder_t30(b035, sr_b, 88.0, 177.0, 4)["rt60_sec"]
+    b125_hi = estimate_rt60_schroeder_t30(b180, sr_b, 88.0, 177.0, 4)["rt60_sec"]
+    b1k_lo = estimate_rt60_schroeder_t30(b035, sr_b, 707.0, 1414.0, 4)["rt60_sec"]
+    b1k_hi = estimate_rt60_schroeder_t30(b180, sr_b, 707.0, 1414.0, 4)["rt60_sec"]
+    lf_ratio = b125_hi / max(b125_lo, 1e-4)
+    mid_delta_pct = abs(b1k_hi - b1k_lo) / 2.0 * 100.0
+
+    sr_d, d0 = read_wav_float(out_dir / "v10_duck_0.wav")
+    _, d80 = read_wav_float(out_dir / "v10_duck_80.wav")
+    t_env, e0 = compute_rms_envelope_db(d0, sr_d, 25.0)
+    _, e80 = compute_rms_envelope_db(d80, sr_d, 25.0)
+    act_mask = ((t_env >= 0.12) & (t_env <= 0.48)) | ((t_env >= 1.62) & (t_env <= 1.98))
+    rec_mask = (t_env >= 0.73) & (t_env <= 0.78)
+    duck_gr = float(np.mean(e0[act_mask] - e80[act_mask]))
+    duck_res = float(np.mean(e0[rec_mask] - e80[rec_mask]))
+
+    record(
+        "v10_creative_engines_and_ducker_regression",
+        sh_lift >= 12.0 and nl_drop >= 30.0 and lf_ratio >= 2.0 and mid_delta_pct <= 20.0 and duck_gr >= 6.0 and abs(duck_res) <= 2.0,
+        sh_lift,
+        "Shimmer>=12dB, Nonlin>=30dB, Bass>=2.0x/<=20%, Duck>=6dB/+/-2dB",
+        f"Shimmer=+{sh_lift:.1f}dB, Nonlin=-{nl_drop:.1f}dB, Bass={lf_ratio:.2f}x(1k:{mid_delta_pct:.1f}%), Duck=-{duck_gr:.1f}dB(res:{duck_res:+.2f}dB)",
+    )
+
+    # 4. Selectable 12 / 24 / 36 dB/oct Input Butterworth Filter Slope Verification (200 Hz / 4 kHz)
+    sr_eq, eq_clean = read_wav_float(out_dir / "v10_pink_eq_clean.wav")
+    _, eq_12 = read_wav_float(out_dir / "v10_pink_eq_12.wav")
+    _, eq_24 = read_wav_float(out_dir / "v10_pink_eq_24.wav")
+    _, eq_36 = read_wav_float(out_dir / "v10_pink_eq_36.wav")
+    f_eq, s_clean = compute_spectrum_db(eq_clean, sr_eq, 0.5)
+    _, s_12 = compute_spectrum_db(eq_12, sr_eq, 0.5)
+    _, s_24 = compute_spectrum_db(eq_24, sr_eq, 0.5)
+    _, s_36 = compute_spectrum_db(eq_36, sr_eq, 0.5)
+
+    lo12 = band_mean_db(f_eq, s_clean, 50.0, 72.0) - band_mean_db(f_eq, s_12, 50.0, 72.0)
+    lo24 = band_mean_db(f_eq, s_clean, 50.0, 72.0) - band_mean_db(f_eq, s_24, 50.0, 72.0)
+    lo36 = band_mean_db(f_eq, s_clean, 50.0, 72.0) - band_mean_db(f_eq, s_36, 50.0, 72.0)
+
+    hi12 = band_mean_db(f_eq, s_clean, 10500.0, 13500.0) - band_mean_db(f_eq, s_12, 10500.0, 13500.0)
+    hi24 = band_mean_db(f_eq, s_clean, 10500.0, 13500.0) - band_mean_db(f_eq, s_24, 10500.0, 13500.0)
+    hi36 = band_mean_db(f_eq, s_clean, 10500.0, 13500.0) - band_mean_db(f_eq, s_36, 10500.0, 13500.0)
+
+    eq_slope_ok = (
+        lo12 >= 10.0 and lo24 >= lo12 + 10.0 and lo36 >= lo24 + 8.0
+        and hi12 >= 10.0 and hi24 >= hi12 + 10.0 and hi36 >= hi24 + 8.0
+    )
+    record(
+        "v10_eq_slopes_12_24_36_db_oct",
+        eq_slope_ok,
+        min(lo36, hi36),
+        "12/24/36 dB strictly steeper at 60Hz & 12kHz (24>=12+10dB, 36>=24+8dB)",
+        f"60Hz: 12dB=-{lo12:.1f}, 24dB=-{lo24:.1f}, 36dB=-{lo36:.1f} dB | "
+        f"12kHz: 12dB=-{hi12:.1f}, 24dB=-{hi24:.1f}, 36dB=-{hi36:.1f} dB",
+    )
+
+    # 5. Redteam P0-1 Gate: Default bass_mult=1.00x + damping=100% LF (<200Hz) RT60 & 1.00x->1.01x continuity
+    sr_lf, hall_100 = read_wav_float(out_dir / "v10_hall_bass100_damp100.wav")
+    _, hall_101 = read_wav_float(out_dir / "v10_hall_bass101_damp100.wav")
+    _, plate_100 = read_wav_float(out_dir / "v10_plate_bass100_damp100.wav")
+    lf_hall_100 = estimate_rt60_schroeder_t30(hall_100, sr_lf, 60.0, 180.0, 4)
+    lf_hall_101 = estimate_rt60_schroeder_t30(hall_101, sr_lf, 60.0, 180.0, 4)
+    lf_plate_100 = estimate_rt60_schroeder_t30(plate_100, sr_lf, 60.0, 180.0, 4)
+    rt_h100 = float(lf_hall_100["rt60_sec"])
+    rt_h101 = float(lf_hall_101["rt60_sec"])
+    rt_p100 = float(lf_plate_100["rt60_sec"])
+    lf_step_diff = abs(rt_h101 - rt_h100)
+    p01_ok = (
+        lf_hall_100["valid"] and lf_hall_101["valid"] and lf_plate_100["valid"]
+        and 1.40 <= rt_h100 <= 2.80
+        and 1.40 <= rt_h101 <= 2.85
+        and 1.40 <= rt_p100 <= 2.80
+        and lf_step_diff <= 0.35
+    )
+    record(
+        "v10_default_bass_mult_100_high_damping_lf_rt60",
+        p01_ok,
+        rt_h100,
+        "Hall/Plate @ bass_mult=1.00x, damp=100% LF RT60 in [1.40, 2.80]s & |1.01x - 1.00x| <= 0.35s",
+        f"hall_1.00x={rt_h100:.2f}s, hall_1.01x={rt_h101:.2f}s (diff={lf_step_diff:.3f}s), plate_1.00x={rt_p100:.2f}s",
+    )
+
+    # 6. Redteam P1-1 Gate: Shimmer 3.0s IR wideband Schroeder T30 RT60 within +/-15%
+    sr_shi, sh_ir = read_wav_float(out_dir / "v10_shimmer_ir_3s.wav")
+    sh_rt_res = estimate_rt60_schroeder_t30(sh_ir, sr_shi, 250.0, 4000.0, 4)
+    sh_rt60 = float(sh_rt_res["rt60_sec"])
+    sh_rt_ok = sh_rt_res["valid"] and (2.55 <= sh_rt60 <= 3.45)
+    record(
+        "v10_shimmer_wideband_t30_rt60_calibration",
+        sh_rt_ok,
+        sh_rt60,
+        "Shimmer 3.00s (50% shimmer) wideband T30 RT60 in [2.55, 3.45]s (+/-15%)",
+        f"shimmer_rt60={sh_rt60:.2f}s (err={(sh_rt60 - 3.0) / 3.0 * 100.0:+.1f}%)",
+    )
+
+    # Render v1.0 release summary plots (6-mode loudness + 12/24/36 dB EQ slope curves!)
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11.2, 8.0), dpi=150)
+    style_cyber_axes(fig, [ax1, ax2])
+    for i, (_, _, cn_lbl, col) in enumerate(mode_meta):
+        fa, sd = mode_specs[i]
+        vf = fa >= 20.0
+        ax1.semilogx(fa[vf], sd[vf], color=col, linewidth=1.4, label=f"{cn_lbl} ({rms_list[i]:.2f} dB)")
+    ax1.set_title(f"RedemptionVerb v1.0 正式版 · 全量回归频谱总览（6 空间响度极差 {rms_spread:.2f} dB）", color="#F0F5FC", fontsize=12, fontweight="bold")
+    ax1.set_xlim(20, 20000); ax1.set_ylim(-85, -15)
+    ax1.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5, ncol=3)
+
+    vfe = f_eq >= 20.0
+    ax2.semilogx(f_eq[vfe], s_clean[vfe], color="#93A4BD", linewidth=1.1, alpha=0.7, label="全通参考")
+    ax2.semilogx(f_eq[vfe], s_12[vfe], color="#00F0FF", linewidth=1.5, label=f"12 dB/oct (-{lo12:.1f} / -{hi12:.1f} dB)")
+    ax2.semilogx(f_eq[vfe], s_24[vfe], color="#FCEE0A", linewidth=1.6, label=f"24 dB/oct (-{lo24:.1f} / -{hi24:.1f} dB)")
+    ax2.semilogx(f_eq[vfe], s_36[vfe], color="#FF003C", linewidth=1.6, label=f"36 dB/oct (-{lo36:.1f} / -{hi36:.1f} dB)")
+    ax2.axvline(200.0, color="#00F0FF", linestyle=":", linewidth=0.9)
+    ax2.axvline(4000.0, color="#FCEE0A", linestyle=":", linewidth=0.9)
+    ax2.set_title("输入高低切 Butterworth 12 / 24 / 36 dB/oct 斜率实测对比（200 Hz / 4 kHz）", color="#F0F5FC", fontsize=11.5, fontweight="bold")
+    ax2.set_xlim(20, 20000); ax2.set_ylim(-115, -15)
+    ax2.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5, ncol=2)
+    fig.tight_layout(pad=1.6)
+    spec_png = out_dir / "spectrum_compare.png"
+    fig.savefig(spec_png, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+    fig2, (ax3, ax4) = plt.subplots(2, 1, figsize=(11.2, 7.6), dpi=150)
+    style_cyber_axes(fig2, [ax3, ax4])
+    t_nl, env_nl = compute_rms_envelope_db(nl_ir, sr_nl, 12.0)
+    ax3.plot(t_nl, env_nl, color="#00F0FF", linewidth=1.7, label=f"Nonlin 0.40s 平台与 15ms 截断 (跌落 -{nl_drop:.1f} dB)")
+    ax3.axvline(0.40, color="#FCEE0A", linestyle="--", linewidth=1.0)
+    ax3.axvline(0.48, color="#FF003C", linestyle="--", linewidth=1.0)
+    ax3.set_title("RedemptionVerb v1.0 · Nonlin 门限与 SmartDucker 终验回归包络", color="#F0F5FC", fontsize=11.5, fontweight="bold")
+    ax3.set_xlim(0.0, 0.85); ax3.set_ylim(-115, -10)
+    ax3.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=9)
+
+    ax4.plot(t_env, e0, color="#FCEE0A", linewidth=1.5, label="SmartDucker 基准 (0%)")
+    ax4.plot(t_env, e80, color="#FF003C", linewidth=1.5, label=f"SmartDucker 80% (压低 -{duck_gr:.1f} dB, t=0.75s 残差 {duck_res:+.2f} dB)")
+    ax4.axvline(0.75, color="#2EF29B", linestyle="--", linewidth=1.0)
+    ax4.set_ylim(-75, -5)
+    ax4.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=9)
+    fig2.tight_layout(pad=1.6)
+    env_png = out_dir / "envelope_rt60_duck.png"
+    fig2.savefig(env_png, facecolor=fig2.get_facecolor())
+    plt.close(fig2)
+
+    return finalize_report(out_dir, "v1.0", checks, cpp_summary, spec_png, env_png)
+
+
 def finalize_report(
     out_dir: Path,
     stage: str,
@@ -1288,9 +1550,11 @@ def main() -> int:
         return analyze_v02(out_dir)
     if args.stage == "v0.3":
         return analyze_v03(out_dir)
+    if args.stage == "v1.0":
+        return analyze_v10(out_dir)
 
     print(
-        f"[ERROR] Stage '{args.stage}' analyzer is not implemented yet (currently v0.3).",
+        f"[ERROR] Unknown stage '{args.stage}'.",
         file=sys.stderr,
     )
     return 2

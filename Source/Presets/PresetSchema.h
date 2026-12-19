@@ -8,26 +8,28 @@ namespace redemption::presets
 
 inline constexpr int kCurrentSchemaVersion = 1;
 
-// Stable cross-version APVTS Parameter IDs (v0.1: 13 pure DSP params; v0.2/v0.3 strictly appended)
-inline constexpr const char* kModeParamId         = "mode";
-inline constexpr const char* kMixParamId          = "mix";
-inline constexpr const char* kPreDelayMsParamId   = "pre_delay_ms";
-inline constexpr const char* kPreDelaySyncParamId = "pre_delay_sync";
-inline constexpr const char* kDecaySecParamId     = "decay_sec";
-inline constexpr const char* kSizeParamId         = "size";
-inline constexpr const char* kDampingParamId      = "damping";
-inline constexpr const char* kModDepthParamId     = "mod_depth";
-inline constexpr const char* kLowCutHzParamId     = "low_cut_hz";
-inline constexpr const char* kHighCutHzParamId    = "high_cut_hz";
-inline constexpr const char* kDuckingParamId      = "ducking";
-inline constexpr const char* kColorModeParamId    = "color_mode";
-inline constexpr const char* kFreezeParamId        = "freeze";
+// Stable cross-version APVTS Parameter IDs (v1.0: 19 pure DSP params; freeze retired at v1.0)
+inline constexpr const char* kModeParamId          = "mode";
+inline constexpr const char* kMixParamId           = "mix";
+inline constexpr const char* kPreDelayMsParamId    = "pre_delay_ms";
+inline constexpr const char* kPreDelaySyncParamId  = "pre_delay_sync";
+inline constexpr const char* kDecaySecParamId      = "decay_sec";
+inline constexpr const char* kSizeParamId          = "size";
+inline constexpr const char* kDampingParamId       = "damping";
+inline constexpr const char* kModDepthParamId      = "mod_depth";
+inline constexpr const char* kLowCutHzParamId      = "low_cut_hz";
+inline constexpr const char* kHighCutHzParamId     = "high_cut_hz";
+inline constexpr const char* kDuckingParamId       = "ducking";
+inline constexpr const char* kColorModeParamId     = "color_mode";
 inline constexpr const char* kWidthParamId         = "width";
 inline constexpr const char* kBassMultParamId      = "bass_mult";
 inline constexpr const char* kShimmerAmountParamId = "shimmer_amount";
 inline constexpr const char* kShimmerPitchParamId  = "shimmer_pitch";
+inline constexpr const char* kBypassParamId        = "bypass";
+inline constexpr const char* kLowCutSlopeParamId   = "low_cut_slope";
+inline constexpr const char* kHighCutSlopeParamId  = "high_cut_slope";
 
-inline constexpr std::array<const char*, 17> kV03ParamIds {{
+inline constexpr std::array<const char*, 19> kV10ParamIds {{
     kModeParamId,
     kMixParamId,
     kPreDelayMsParamId,
@@ -40,14 +42,35 @@ inline constexpr std::array<const char*, 17> kV03ParamIds {{
     kHighCutHzParamId,
     kDuckingParamId,
     kColorModeParamId,
-    kFreezeParamId,
+    kWidthParamId,
+    kBassMultParamId,
+    kShimmerAmountParamId,
+    kShimmerPitchParamId,
+    kBypassParamId,
+    kLowCutSlopeParamId,
+    kHighCutSlopeParamId
+}};
+
+inline constexpr std::array<const char*, 16> kV03ParamIds {{
+    kModeParamId,
+    kMixParamId,
+    kPreDelayMsParamId,
+    kPreDelaySyncParamId,
+    kDecaySecParamId,
+    kSizeParamId,
+    kDampingParamId,
+    kModDepthParamId,
+    kLowCutHzParamId,
+    kHighCutHzParamId,
+    kDuckingParamId,
+    kColorModeParamId,
     kWidthParamId,
     kBassMultParamId,
     kShimmerAmountParamId,
     kShimmerPitchParamId
 }};
 
-inline constexpr std::array<const char*, 14> kV02ParamIds {{
+inline constexpr std::array<const char*, 13> kV02ParamIds {{
     kModeParamId,
     kMixParamId,
     kPreDelayMsParamId,
@@ -60,11 +83,10 @@ inline constexpr std::array<const char*, 14> kV02ParamIds {{
     kHighCutHzParamId,
     kDuckingParamId,
     kColorModeParamId,
-    kFreezeParamId,
     kWidthParamId
 }};
 
-inline constexpr std::array<const char*, 13> kV01ParamIds {{
+inline constexpr std::array<const char*, 12> kV01ParamIds {{
     kModeParamId,
     kMixParamId,
     kPreDelayMsParamId,
@@ -76,8 +98,7 @@ inline constexpr std::array<const char*, 13> kV01ParamIds {{
     kLowCutHzParamId,
     kHighCutHzParamId,
     kDuckingParamId,
-    kColorModeParamId,
-    kFreezeParamId
+    kColorModeParamId
 }};
 
 [[nodiscard]] inline juce::StringArray getModeSlotDisplayNames()
@@ -122,6 +143,15 @@ inline constexpr std::array<const char*, 13> kV01ParamIds {{
         "+12st",
         "+7st",
         juce::String::fromUTF8("双声部")
+    };
+}
+
+[[nodiscard]] inline juce::StringArray getFilterSlopeDisplayNames()
+{
+    return {
+        "12 dB",
+        "24 dB",
+        "36 dB"
     };
 }
 

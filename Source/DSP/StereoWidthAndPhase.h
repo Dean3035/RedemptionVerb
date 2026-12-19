@@ -32,8 +32,7 @@ public:
 
     [[nodiscard]] float getCorrelation() const noexcept { return lastCorrelation; }
 
-    void processSubBlock(float* wetL, float* wetR, int numSamples,
-                         float widthPct, bool computeCorrelation) noexcept
+    void processWidthSubBlock(float* wetL, float* wetR, int numSamples, float widthPct) noexcept
     {
         const float targetW = std::clamp(widthPct * 0.01f, 0.0f, 1.5f);
         if (! initialized)
@@ -74,23 +73,34 @@ public:
 
             wetL[i] = outL;
             wetR[i] = outR;
-
-            if (computeCorrelation)
-            {
-                covLR += corrSmoothCoeff * (outL * outR - covLR);
-                powL  += corrSmoothCoeff * (outL * outL - powL);
-                powR  += corrSmoothCoeff * (outR * outR - powR);
-            }
         }
+    }
 
-        if (computeCorrelation)
+    void analyzeCorrelationSubBlock(const float* busL, const float* busR, int numSamples) noexcept
+    {
+        for (int i = 0; i < numSamples; ++i)
         {
-            const float denom = std::sqrt(std::max(0.0f, powL * powR));
-            if (denom > 1.0e-10f)
-                lastCorrelation = std::clamp(covLR / denom, -1.0f, 1.0f);
-            else
-                lastCorrelation = 1.0f;
+            const float outL = busL[i];
+            const float outR = busR[i];
+            covLR += corrSmoothCoeff * (outL * outR - covLR);
+            powL  += corrSmoothCoeff * (outL * outL - powL);
+            powR  += corrSmoothCoeff * (outR * outR - powR);
         }
+
+        const float denom = std::sqrt(std::max(0.0f, powL * powR));
+        if (denom > 1.0e-10f)
+            lastCorrelation = std::clamp(covLR / denom, -1.0f, 1.0f);
+        else
+            lastCorrelation = 1.0f;
+    }
+
+    // Legacy combined helper kept for unit tests if called directly
+    void processSubBlock(float* wetL, float* wetR, int numSamples,
+                         float widthPct, bool computeCorrelation) noexcept
+    {
+        processWidthSubBlock(wetL, wetR, numSamples, widthPct);
+        if (computeCorrelation)
+            analyzeCorrelationSubBlock(wetL, wetR, numSamples);
     }
 
 private:
