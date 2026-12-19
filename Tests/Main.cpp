@@ -71,6 +71,7 @@ void applyV01Baseline(RedemptionVerbProcessor& proc)
     setParam(proc, kDuckingParamId,      0.0f);     // 0%
     setParam(proc, kColorModeParamId,    0.0f);     // Clean
     setParam(proc, kFreezeParamId,       0.0f);     // Off
+    setParam(proc, kWidthParamId,        100.0f);   // 100% natural stereo
 }
 
 bool writeFloat32Wav(const juce::File& file, double sampleRate, const juce::AudioBuffer<float>& buffer)
@@ -852,9 +853,9 @@ int runV01(const juce::File& outDir)
         RedemptionVerbProcessor proc;
         configureProcessor(proc, false, 48000.0, 256);
 
-        // 8a. Batch run all 6 factory presets
+        // 8a. Batch run factory presets (at least 6 from v0.1 onward)
         const auto& factory = proc.getPresetManager().getFactoryPresets();
-        bool factoryCountOk = (factory.size() == 6);
+        bool factoryCountOk = (factory.size() >= 6);
         bool factoryRunOk = true;
         const auto testBurst = makePinkNoiseBuffer(48000.0, 0.35, -18.0, 777u);
         for (int i = 0; i < static_cast<int>(factory.size()); ++i)
@@ -1076,13 +1077,616 @@ int runV01(const juce::File& outDir)
     return writeSummaryAndReturn(outDir, "v0.1", benchmarkAvgBlockUs, checks);
 }
 
+//==============================================================================
+// Stage: v0.2 (Phase 2 Multi-Space FDN + Three-Way Calibration + Width/Phase)
+//==============================================================================
+int runV02(const juce::File& outDir)
+{
+    using namespace redemption::presets;
+    outDir.createDirectory();
+    std::vector<CheckResult> checks;
+    double benchmarkAvgBlockUs = 0.0;
+
+    // -------------------------------------------------------------------------
+    // 1. APVTS 14-Param Contract + v0.1 Backward State Migration (RV-PARAM-02)
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor proc;
+        bool allPresent = true;
+        for (const char* id : kV02ParamIds)
+        {
+            if (proc.getAPVTS().getParameter(id) == nullptr || proc.getAPVTS().getRawParameterValue(id) == nullptr)
+                allPresent = false;
+        }
+        auto* modeChoice = dynamic_cast<juce::AudioParameterChoice*>(proc.getAPVTS().getParameter(kModeParamId));
+        auto* widthP     = proc.getAPVTS().getParameter(kWidthParamId);
+        const bool namesOk = (modeChoice != nullptr && modeChoice->choices.size() == 8
+                           && widthP != nullptr && widthP->getName(64) == juce::String::fromUTF8("立体声宽度"));
+        const bool noMixLockInApvts = (proc.getAPVTS().getParameter("mix_lock") == nullptr);
+
+        // Simulate loading a legacy v0.1 DAW state JSON that lacks `width`
+        setParam(proc, kWidthParamId, 35.0f);
+        const std::string legacyV01Json = R"({
+            "schemaVersion": 1,
+            "plugin": "RedemptionVerb",
+            "version": "0.1.0",
+            "currentPresetName": "贴耳主唱",
+            "mixLock": false,
+            "activeAbSlot": 0,
+            "params": {
+                "mode": 0.0,
+                "mix": 33.0,
+                "pre_delay_ms": 28.0,
+                "pre_delay_sync": 0.0,
+                "decay_sec": 2.40,
+                "size": 55.0,
+                "damping": 42.0,
+                "mod_depth": 28.0,
+                "low_cut_hz": 160.0,
+                "high_cut_hz": 9500.0,
+                "ducking": 35.0,
+                "color_mode": 1.0,
+                "freeze": 0.0
+            }
+        })";
+        proc.setStateInformation(legacyV01Json.data(), static_cast<int>(legacyV01Json.size()));
+        const bool legacyRestoredOk = (std::abs(getParam(proc, kMixParamId) - 33.0f) < 1e-3f)
+                                   && (std::abs(getParam(proc, kDecaySecParamId) - 2.40f) < 0.02f)
+                                   && (std::abs(getParam(proc, kWidthParamId) - 100.0f) < 1e-3f);
+
+        const bool ok = allPresent && namesOk && noMixLockInApvts && legacyRestoredOk;
+        checks.push_back({
+            "v02_apvts_14_params_and_v01_migration", ok, ok ? 14.0 : 0.0,
+            "14 params, width defaults to 100% on v0.1 state load",
+            "allPresent=" + std::to_string(allPresent) + ", namesOk=" + std::to_string(namesOk)
+                + ", legacyWidth=" + std::to_string(getParam(proc, kWidthParamId))
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. All 6 Modes IR (5.5s), Pink Noise (3.0s, width=100% & 0%), & FDN Multi-SR/Size
+    // -------------------------------------------------------------------------
+    {
+        const auto pinkDry = makePinkNoiseBuffer(48000.0, 3.0, -18.0, 202602u);
+        const auto imp48   = makeImpulseBuffer(48000.0, 5.5, 64);
+
+        bool allWavOk = true;
+        bool anyNan = false;
+        double maxDc = 0.0;
+        double worstMonoDiffDb = -200.0;
+        double worstMonoDropDb = 0.0;
+        std::ostringstream monoOss;
+
+        for (int m = 0; m <= 5; ++m)
+        {
+            // 2a. Impulse response (decay = 2.0s baseline)
+            {
+                RedemptionVerbProcessor proc;
+                configureProcessor(proc, false, 48000.0, 256);
+                applyV01Baseline(proc);
+                setParam(proc, kModeParamId, static_cast<float>(m));
+                const auto irOut = runThroughProcessor(proc, imp48, false, 256);
+                const auto st = inspectBuffer(irOut);
+                maxDc = std::max(maxDc, st.dcMeanAbs);
+                anyNan = anyNan || st.hasNanOrInf;
+                allWavOk = allWavOk && (st.rmsLinear > 1e-4)
+                        && writeFloat32Wav(outDir.getChildFile("v02_ir_mode" + juce::String(m) + ".wav"), 48000.0, irOut);
+            }
+
+            // 2b. Stereo pink noise (width = 100%)
+            double stereoRmsDb = -120.0;
+            {
+                RedemptionVerbProcessor proc;
+                configureProcessor(proc, false, 48000.0, 256);
+                applyV01Baseline(proc);
+                setParam(proc, kModeParamId, static_cast<float>(m));
+                setParam(proc, kWidthParamId, 100.0f);
+                const auto wet = runThroughProcessor(proc, pinkDry, false, 256);
+                const auto st = inspectBuffer(wet);
+                anyNan = anyNan || st.hasNanOrInf;
+                allWavOk = allWavOk && writeFloat32Wav(outDir.getChildFile("v02_pink_mode" + juce::String(m) + ".wav"), 48000.0, wet);
+
+                // Steady RMS over [0.8s .. 3.0s]
+                double sumSq = 0.0;
+                const int i0 = static_cast<int>(48000 * 0.8);
+                const int cnt = wet.getNumSamples() - i0;
+                for (int i = i0; i < wet.getNumSamples(); ++i)
+                {
+                    const double l = wet.getSample(0, i);
+                    const double r = wet.getSample(1, i);
+                    sumSq += 0.5 * (l * l + r * r);
+                }
+                stereoRmsDb = 10.0 * std::log10(std::max(sumSq / std::max(1, cnt), 1e-18));
+            }
+
+            // 2c. Strict Mono (width = 0%)
+            {
+                RedemptionVerbProcessor proc;
+                configureProcessor(proc, false, 48000.0, 256);
+                applyV01Baseline(proc);
+                setParam(proc, kModeParamId, static_cast<float>(m));
+                setParam(proc, kWidthParamId, 0.0f);
+                const auto mono = runThroughProcessor(proc, pinkDry, false, 256);
+                const auto st = inspectBuffer(mono);
+                anyNan = anyNan || st.hasNanOrInf;
+                allWavOk = allWavOk && writeFloat32Wav(outDir.getChildFile("v02_mono_mode" + juce::String(m) + ".wav"), 48000.0, mono);
+
+                double sumSq = 0.0, diffSq = 0.0;
+                const int i0 = static_cast<int>(48000 * 0.8);
+                const int cnt = mono.getNumSamples() - i0;
+                for (int i = i0; i < mono.getNumSamples(); ++i)
+                {
+                    const double l = mono.getSample(0, i);
+                    const double r = mono.getSample(1, i);
+                    sumSq  += 0.5 * (l * l + r * r);
+                    diffSq += (l - r) * (l - r);
+                }
+                const double monoRmsDb = 10.0 * std::log10(std::max(sumSq / std::max(1, cnt), 1e-18));
+                const double diffDb    = 10.0 * std::log10(std::max(diffSq / std::max(1, cnt), 1e-24));
+                const double dropDb    = stereoRmsDb - monoRmsDb;
+                worstMonoDiffDb = std::max(worstMonoDiffDb, diffDb);
+                worstMonoDropDb = std::max(worstMonoDropDb, dropDb);
+                monoOss << "m" << m << "(drop=" << std::fixed << std::setprecision(2) << dropDb << "dB) ";
+            }
+        }
+
+        // 2d. FDN Hall Multi-SR (44.1 / 96 kHz) & Size (10% / 90%) RT60 exports
+        struct FdnIrCase { double sr; float sizePct; const char* fname; };
+        const FdnIrCase fdnCases[] = {
+            { 44100.0, 55.0f, "v02_ir_hall_44100.wav"  },
+            { 96000.0, 55.0f, "v02_ir_hall_96000.wav"  },
+            { 48000.0, 10.0f, "v02_ir_hall_size10.wav" },
+            { 48000.0, 90.0f, "v02_ir_hall_size90.wav" }
+        };
+        for (const auto& fc : fdnCases)
+        {
+            RedemptionVerbProcessor proc;
+            configureProcessor(proc, false, fc.sr, 256);
+            applyV01Baseline(proc);
+            setParam(proc, kModeParamId, 3.0f); // Hall
+            setParam(proc, kSizeParamId, fc.sizePct);
+            const auto imp = makeImpulseBuffer(fc.sr, 5.5, 64);
+            const auto wet = runThroughProcessor(proc, imp, false, 256);
+            const auto st  = inspectBuffer(wet);
+            maxDc = std::max(maxDc, st.dcMeanAbs);
+            anyNan = anyNan || st.hasNanOrInf;
+            allWavOk = allWavOk && (st.rmsLinear > 1e-4) && writeFloat32Wav(outDir.getChildFile(fc.fname), fc.sr, wet);
+        }
+
+        const bool ok = allWavOk && (! anyNan) && (maxDc < 1e-4)
+                     && (worstMonoDiffDb < -90.0) && (worstMonoDropDb <= 4.5);
+        checks.push_back({
+            "v02_6modes_export_dc_and_mono_fold", ok, worstMonoDropDb,
+            "all 6 modes DC < 1e-4, width=0% L-R < -90 dBFS & drop <= 4.5 dB",
+            "maxDc=" + std::to_string(maxDc) + ", worstLminusR=" + std::to_string(worstMonoDiffDb) + "dB, " + monoOss.str()
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Rapid Mode Switching inside 100 ms: plate -> room -> hall -> cathedral
+    //    (exercises dual FDN Slot A/B crossfade + mid-fade pendingMode queue!)
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor proc;
+        const int sr = 48000;
+        configureProcessor(proc, false, sr, 256);
+        applyV01Baseline(proc);
+        setParam(proc, kModeParamId, 0.0f); // Start in Plate
+
+        const float ampM18 = static_cast<float>(std::pow(10.0, -18.0 / 20.0));
+        const int totalN = static_cast<int>(sr * 1.20);
+        const auto dry = makeSineBuffer(sr, 1.20, 1000.0, ampM18, true);
+        juce::AudioBuffer<float> out(2, totalN);
+        juce::MidiBuffer midi;
+
+        // Schedule 3 transitions within 70 ms (< 100 ms):
+        //   t = 0.350 s: Plate (0) -> Room (1)
+        //   t = 0.362 s: Room (1)  -> Hall (3) [arrives mid-20ms-fade -> queues in pendingMode!]
+        //   t = 0.415 s: Hall (3)  -> Cathedral (4) [FDN Slot A <-> Slot B crossfade!]
+        const int tSw1 = static_cast<int>(sr * 0.350);
+        const int tSw2 = static_cast<int>(sr * 0.362);
+        const int tSw3 = static_cast<int>(sr * 0.415);
+
+        int offset = 0;
+        while (offset < totalN)
+        {
+            const int n = std::min(64, totalN - offset);
+            if (offset >= tSw3)      setParam(proc, kModeParamId, 4.0f);
+            else if (offset >= tSw2) setParam(proc, kModeParamId, 3.0f);
+            else if (offset >= tSw1) setParam(proc, kModeParamId, 1.0f);
+
+            juce::AudioBuffer<float> blk(2, n);
+            blk.copyFrom(0, 0, dry, 0, offset, n);
+            blk.copyFrom(1, 0, dry, 1, offset, n);
+            proc.processBlock(blk, midi);
+            out.copyFrom(0, offset, blk, 0, 0, n);
+            out.copyFrom(1, offset, blk, 1, 0, n);
+            offset += n;
+        }
+
+        writeFloat32Wav(outDir.getChildFile("v02_mode_switch_100ms.wav"), sr, out);
+
+        const auto st = inspectBuffer(out);
+        const double sBefore = maxFirstDiffInRange(out, static_cast<int>(sr * 0.20), tSw1 - 64);
+        const double sAfter  = maxFirstDiffInRange(out, static_cast<int>(sr * 0.70), totalN - 64);
+        const double sRef    = std::max({ sBefore, sAfter, 1e-6 });
+        const double sSwitch = maxFirstDiffInRange(out, tSw1, static_cast<int>(sr * 0.55));
+        const double ratio   = sSwitch / sRef;
+
+        // Check no isolated 2nd-diff discontinuity spike (> 3.5x steady 2nd-diff ref)
+        auto maxSecondDiff = [&](int a, int b) {
+            double m = 0.0;
+            for (int i = std::max(2, a); i <= std::min(totalN - 1, b); ++i)
+            {
+                const double d2L = std::abs(out.getSample(0, i) - 2.0 * out.getSample(0, i - 1) + out.getSample(0, i - 2));
+                const double d2R = std::abs(out.getSample(1, i) - 2.0 * out.getSample(1, i - 1) + out.getSample(1, i - 2));
+                m = std::max({ m, d2L, d2R });
+            }
+            return m;
+        };
+        const double d2Ref = std::max({ maxSecondDiff(static_cast<int>(sr * 0.20), tSw1 - 64),
+                                        maxSecondDiff(static_cast<int>(sr * 0.70), totalN - 64), 1e-6 });
+        const double d2Sw  = maxSecondDiff(tSw1, static_cast<int>(sr * 0.55));
+        const double d2Ratio = d2Sw / d2Ref;
+
+        const bool landedOnCathedral = (proc.getActiveResolvedModeIndex() == 4);
+        const bool ok = (! st.hasNanOrInf) && landedOnCathedral && (ratio <= 2.5) && (d2Ratio <= 4.0);
+        checks.push_back({
+            "v02_rapid_mode_switch_100ms_click_free", ok, ratio,
+            "max(|dy|) <= 2.5 * S_ref, no 2nd-diff spike, pendingMode lands on Cathedral",
+            "d1_ratio=" + std::to_string(ratio) + "x, d2_ratio=" + std::to_string(d2Ratio)
+                + "x, activeMode=" + std::to_string(proc.getActiveResolvedModeIndex())
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Frozen Mode Switch Auto-Unfreeze & Rising-Edge Latch (RV-DSP-01)
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor proc;
+        configureProcessor(proc, false, 48000.0, 256);
+        applyV01Baseline(proc);
+        setParam(proc, kModeParamId, 0.0f); // Plate
+
+        const auto burst = makePinkNoiseBuffer(48000.0, 0.4, -18.0, 9001u);
+        runThroughProcessor(proc, burst, false, 256);
+
+        // Engage Freeze on Plate
+        setParam(proc, kFreezeParamId, 1.0f);
+        juce::AudioBuffer<float> sil(2, 48000 / 2);
+        sil.clear();
+        const auto frzHold = runThroughProcessor(proc, sil, false, 256);
+        const double frzRmsDb = 20.0 * std::log10(std::max(inspectBuffer(frzHold).rmsLinear, 1e-12));
+
+        // Switch mode Plate -> Hall while APVTS freeze is STILL 1.0 (before Timer runs!)
+        setParam(proc, kModeParamId, 3.0f);
+        const auto afterSwitch = runThroughProcessor(proc, burst, false, 256);
+        const double afterRmsDb = 20.0 * std::log10(std::max(inspectBuffer(afterSwitch).rmsLinear, 1e-12));
+
+        // Simulate Processor Timer polling pendingFreezeReset -> must clear APVTS freeze to 0
+        proc.pollPendingHostSync();
+        const bool freezeCleared = (getParam(proc, kFreezeParamId) < 0.5f);
+
+        const bool ok = (frzRmsDb > -45.0) && (afterRmsDb > -45.0) && freezeCleared;
+        checks.push_back({
+            "v02_frozen_mode_switch_auto_unfreeze", ok, afterRmsDb,
+            "rising-edge latch prevents silent freeze lock & clears APVTS freeze=0",
+            "frzRmsDb=" + std::to_string(frzRmsDb) + ", postSwitchRmsDb=" + std::to_string(afterRmsDb)
+                + ", freezeCleared=" + std::to_string(freezeCleared)
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. ModernFDNEngine Freeze 5s Zero-Drift & Silent Floor
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor proc;
+        configureProcessor(proc, false, 48000.0, 256);
+        applyV01Baseline(proc);
+        setParam(proc, kModeParamId, 3.0f); // Hall (8ch FDN)
+
+        const auto excite = makePinkNoiseBuffer(48000.0, 0.5, -18.0, 4242u);
+        runThroughProcessor(proc, excite, false, 256);
+        setParam(proc, kFreezeParamId, 1.0f);
+        juce::AudioBuffer<float> tailSil(2, 48000 * 6);
+        tailSil.clear();
+        const auto part2 = runThroughProcessor(proc, tailSil, false, 256);
+
+        std::array<double, 5> secDb {};
+        double maxPeak = 0.0;
+        bool hasNan = false;
+        for (int sec = 0; sec < 5; ++sec)
+        {
+            const int i0 = static_cast<int>(48000 * (0.5 + sec));
+            double sumSq = 0.0;
+            for (int i = i0; i < i0 + 48000; ++i)
+            {
+                const float l = part2.getSample(0, i);
+                const float r = part2.getSample(1, i);
+                if (! std::isfinite(l) || ! std::isfinite(r)) { hasNan = true; continue; }
+                maxPeak = std::max({ maxPeak, static_cast<double>(std::abs(l)), static_cast<double>(std::abs(r)) });
+                sumSq += 0.5 * (static_cast<double>(l) * l + static_cast<double>(r) * r);
+            }
+            secDb[static_cast<size_t>(sec)] = 10.0 * std::log10(std::max(sumSq / 48000.0, 1e-18));
+        }
+        const double maxDev = std::max(
+            *std::max_element(secDb.begin(), secDb.end()) - secDb[0],
+            secDb[0] - *std::min_element(secDb.begin(), secDb.end()));
+
+        // Silent FDN freeze must stay < -100 dBFS
+        RedemptionVerbProcessor procSil;
+        configureProcessor(procSil, false, 48000.0, 256);
+        applyV01Baseline(procSil);
+        setParam(procSil, kModeParamId, 3.0f);
+        setParam(procSil, kFreezeParamId, 1.0f);
+        juce::AudioBuffer<float> pureSil(2, 48000 * 5);
+        pureSil.clear();
+        const auto silOut = runThroughProcessor(procSil, pureSil, false, 256);
+        const auto silSt  = inspectBuffer(silOut);
+        const double silPeakDb = 20.0 * std::log10(std::max(silSt.maxAbsValue, 1e-12));
+
+        const bool ok = (! hasNan) && (! silSt.hasNanOrInf)
+                     && (maxDev <= 1.5) && (maxPeak <= 1.0) && (secDb[0] > -50.0) && (silPeakDb < -100.0);
+        checks.push_back({
+            "v02_fdn_freeze_5s_stability_and_silent_floor", ok, maxDev,
+            "FDN 5s drift <= +/-1.5 dB, peak <= 1.0, silent < -100 dBFS",
+            "sec0=" + std::to_string(secDb[0]) + "dB, sec4=" + std::to_string(secDb[4]) + "dB, maxDev="
+                + std::to_string(maxDev) + "dB, peak=" + std::to_string(maxPeak) + ", silDb=" + std::to_string(silPeakDb)
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Width Sweep (0% -> 150%) Zipper-Free & Live Correlation Telemetry
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor proc;
+        const int sr = 48000;
+        configureProcessor(proc, false, sr, 256);
+        applyV01Baseline(proc);
+        setParam(proc, kModeParamId, 3.0f); // Hall
+        setParam(proc, kWidthParamId, 0.0f);
+        proc.setEditorVisible(true);
+
+        const auto pink = makePinkNoiseBuffer(sr, 0.4, -18.0, 3333u);
+        runThroughProcessor(proc, pink, false, 256);
+        const float corrMono = proc.getStereoCorrelation();
+
+        setParam(proc, kWidthParamId, 100.0f);
+        runThroughProcessor(proc, pink, false, 256);
+        const float corrStereo = proc.getStereoCorrelation();
+
+        // Rapid width 0% -> 150% sweep on 1 kHz sine
+        RedemptionVerbProcessor procSw;
+        configureProcessor(procSw, false, sr, 256);
+        applyV01Baseline(procSw);
+        setParam(procSw, kModeParamId, 3.0f);
+        setParam(procSw, kWidthParamId, 0.0f);
+
+        const int preN = static_cast<int>(sr * 0.35);
+        const int swN  = static_cast<int>(sr * 0.10);
+        const int totN = preN + swN + static_cast<int>(sr * 0.40);
+        const auto dry = makeSineBuffer(sr, static_cast<double>(totN) / sr, 1000.0,
+                                        static_cast<float>(std::pow(10.0, -18.0 / 20.0)), true);
+        juce::AudioBuffer<float> out(2, totN);
+        juce::MidiBuffer midi;
+        int off = 0;
+        while (off < totN)
+        {
+            const int n = std::min(64, totN - off);
+            if (off >= preN && off < preN + swN)
+                setParam(procSw, kWidthParamId, 150.0f * static_cast<float>(off - preN) / static_cast<float>(swN));
+            else if (off >= preN + swN)
+                setParam(procSw, kWidthParamId, 150.0f);
+
+            juce::AudioBuffer<float> blk(2, n);
+            blk.copyFrom(0, 0, dry, 0, off, n);
+            blk.copyFrom(1, 0, dry, 1, off, n);
+            procSw.processBlock(blk, midi);
+            out.copyFrom(0, off, blk, 0, 0, n);
+            out.copyFrom(1, off, blk, 1, 0, n);
+            off += n;
+        }
+        const double sRef = std::max({ maxFirstDiffInRange(out, static_cast<int>(sr * 0.20), preN - 64),
+                                       maxFirstDiffInRange(out, preN + swN + static_cast<int>(sr * 0.20), totN - 64), 1e-6 });
+        const double ratio = maxFirstDiffInRange(out, preN, preN + swN + static_cast<int>(sr * 0.08)) / sRef;
+
+        const bool ok = (corrMono > 0.99f) && (corrStereo > -0.1f && corrStereo < 0.85f)
+                     && (! inspectBuffer(out).hasNanOrInf) && (ratio <= 2.5);
+        checks.push_back({
+            "v02_width_sweep_and_phase_telemetry", ok, ratio,
+            "mono corr > 0.99, stereo corr in (-0.1, 0.85), sweep <= 2.5*S_ref",
+            "corrMono=" + std::to_string(corrMono) + ", corrStereo=" + std::to_string(corrStereo)
+                + ", sweepRatio=" + std::to_string(ratio) + "x"
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. 12 Factory Presets Batch (all 6 modes covered) + Live v0.2 UI Snapshot
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor proc;
+        configureProcessor(proc, false, 48000.0, 256);
+        const auto& factory = proc.getPresetManager().getFactoryPresets();
+        std::array<bool, 6> modeCovered {};
+        bool allRunOk = (factory.size() == 12);
+        const auto testBurst = makePinkNoiseBuffer(48000.0, 0.30, -18.0, 777u);
+        for (int i = 0; i < static_cast<int>(factory.size()); ++i)
+        {
+            if (! proc.loadFactoryPreset(i))
+                allRunOk = false;
+            const int m = factory[static_cast<size_t>(i)].getModeIndex();
+            if (m >= 0 && m < 6)
+                modeCovered[static_cast<size_t>(m)] = true;
+            const auto out = runThroughProcessor(proc, testBurst, false, 256);
+            const auto st = inspectBuffer(out);
+            if (st.hasNanOrInf || st.rmsLinear < 1e-4)
+                allRunOk = false;
+        }
+        bool all6Covered = true;
+        for (bool b : modeCovered) all6Covered = all6Covered && b;
+
+        // Render live v0.2 UI preview PNG at 125% (1200x700) on Hall preset (index 3: 副歌大厅)
+        bool uiOk = false;
+        {
+            RedemptionVerbProcessor uiProc;
+            configureProcessor(uiProc, false, 48000.0, 256);
+            uiProc.loadFactoryPreset(3); // 副歌大厅 [大厅 Hall]
+            uiProc.setEditorVisible(true);
+            const auto uiAudio = makePinkNoiseBuffer(48000.0, 0.30, -14.0, 888u);
+            runThroughProcessor(uiProc, uiAudio, false, 256);
+
+            std::unique_ptr<juce::AudioProcessorEditor> rawEd(uiProc.createEditor());
+            if (auto* ed = dynamic_cast<RedemptionVerbEditor*>(rawEd.get()))
+            {
+                ed->applyUiScale(1.25f, false);
+                juce::Image snap(juce::Image::ARGB, ed->getWidth(), ed->getHeight(), true, juce::SoftwareImageType());
+                {
+                    juce::Graphics g(snap);
+                    ed->paintEntireComponent(g, true);
+                }
+                if (auto stream = outDir.getChildFile("ui_preview_v02.png").createOutputStream())
+                {
+                    stream->setPosition(0);
+                    stream->truncate();
+                    juce::PNGImageFormat pngFmt;
+                    pngFmt.writeImageToStream(snap, *stream);
+                }
+
+                // Also render visual preview of the redesigned Cyberpunk HUD PopupMenus (Mode + Preset + Submenu)
+                // anchored at exact y = 45 logical baseline to verify pixel-locked alignment & aesthetics
+                {
+                    juce::Image popupSnap = snap.createCopy();
+                    juce::Graphics pg(popupSnap);
+                    pg.addTransform(juce::AffineTransform::scale(1.25f, 1.25f));
+
+                    redemption::ui::CyberLookAndFeel lnf;
+                    auto paintMockMenu = [&](int mx, int my, int mw, const juce::String& hdr,
+                                             const std::vector<std::tuple<juce::String, bool, bool, bool>>& rows)
+                    {
+                        const int pad = lnf.getPopupMenuBorderSize();
+                        int mh = pad * 2 + (hdr.isNotEmpty() ? 24 : 0);
+                        for (const auto& r : rows)
+                            mh += (std::get<0>(r) == "---") ? 9 : 30;
+
+                        juce::Graphics::ScopedSaveState ss(pg);
+                        pg.setOrigin(mx, my);
+                        lnf.drawPopupMenuBackground(pg, mw, mh);
+                        int cy = pad;
+                        if (hdr.isNotEmpty())
+                        {
+                            lnf.drawPopupMenuSectionHeader(pg, juce::Rectangle<int>(pad, cy, mw - pad * 2, 24), hdr);
+                            cy += 24;
+                        }
+                        for (const auto& [txt, ticked, hi, sub] : rows)
+                        {
+                            const bool sep = (txt == "---");
+                            const int rh = sep ? 9 : 30;
+                            lnf.drawPopupMenuItem(pg, juce::Rectangle<int>(pad, cy, mw - pad * 2, rh),
+                                                  sep, true, hi, ticked, sub, txt, {}, nullptr, nullptr);
+                            cy += rh;
+                        }
+                    };
+
+                    paintMockMenu(188, 45, 186, juce::String::fromUTF8("混响空间 // ENGINE"), {
+                        { juce::String::fromUTF8("板式\tPlate"),     false, false, false },
+                        { juce::String::fromUTF8("房间\tRoom"),      false, false, false },
+                        { juce::String::fromUTF8("混响室\tChamber"), false, true,  false },
+                        { juce::String::fromUTF8("大厅\tHall"),      true,  false, false },
+                        { juce::String::fromUTF8("教堂\tCathedral"), false, false, false },
+                        { juce::String::fromUTF8("深空\tSpace"),     false, false, false }
+                    });
+
+                    paintMockMenu(460, 45, 204, juce::String::fromUTF8("按用途浏览 // PRESETS"), {
+                        { juce::String::fromUTF8("主唱与和声\t4"),   false, true,  true  },
+                        { juce::String::fromUTF8("鼓组与打击\t2"),   false, false, true  },
+                        { juce::String::fromUTF8("合成器与键盘\t3"), false, false, true  },
+                        { juce::String::fromUTF8("氛围与特色\t2"),   false, false, true  },
+                        { juce::String::fromUTF8("发送轨通用\t1"),   false, false, true  },
+                        { "---",                                     false, false, false },
+                        { juce::String::fromUTF8("按混响空间浏览"),   false, false, true  },
+                        { "---",                                     false, false, false },
+                        { juce::String::fromUTF8("保存当前预设..."),  false, false, false }
+                    });
+
+                    paintMockMenu(666, 72, 260, {}, {
+                        { juce::String::fromUTF8("贴耳主唱\t板式 Plate · 2.1s"),      false, false, false },
+                        { juce::String::fromUTF8("抒情主唱\t板式 Plate · 3.4s"),      false, false, false },
+                        { juce::String::fromUTF8("温暖人声\t混响室 Chamber · 1.6s"),  false, true,  false },
+                        { juce::String::fromUTF8("副歌主唱\t大厅 Hall · 2.9s"),       true,  false, false }
+                    });
+
+                    if (auto stream = outDir.getChildFile("ui_popup_preview_v02.png").createOutputStream())
+                    {
+                        stream->setPosition(0);
+                        stream->truncate();
+                        juce::PNGImageFormat pngFmt;
+                        pngFmt.writeImageToStream(popupSnap, *stream);
+                    }
+                }
+                ed->setVisible(false);
+                ed->visibilityChanged();
+                uiOk = (! uiProc.isEditorVisible());
+            }
+        }
+
+        const bool ok = allRunOk && all6Covered && uiOk;
+        checks.push_back({
+            "v02_12_presets_all_6_modes_and_ui_snapshot", ok, static_cast<double>(factory.size()),
+            "12 presets covering all 6 modes (0..5) + v0.2 UI PNG",
+            "count=" + std::to_string(factory.size()) + ", all6Covered=" + std::to_string(all6Covered)
+                + ", uiOk=" + std::to_string(uiOk)
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Single-Core Release CPU Timing Budget (< 240 us at 48 kHz / 256 samples, 8ch FDN Hall)
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor proc;
+        configureProcessor(proc, false, 48000.0, 256);
+        proc.loadFactoryPreset(3); // 副歌大厅: 8ch FDN Hall + Warm Color + Width + SmartDucker + SVF
+        proc.setEditorVisible(false);
+
+        const auto srcBlock = makePinkNoiseBuffer(48000.0, 256.0 / 48000.0, -18.0, 999u);
+        juce::AudioBuffer<float> work(2, 256);
+        juce::MidiBuffer midi;
+
+        for (int i = 0; i < 100; ++i)
+        {
+            work.copyFrom(0, 0, srcBlock, 0, 0, 256);
+            work.copyFrom(1, 0, srcBlock, 1, 0, 256);
+            proc.processBlock(work, midi);
+        }
+
+        constexpr int kIters = 1000;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i)
+        {
+            work.copyFrom(0, 0, srcBlock, 0, 0, 256);
+            work.copyFrom(1, 0, srcBlock, 1, 0, 256);
+            proc.processBlock(work, midi);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+
+        benchmarkAvgBlockUs = std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(kIters);
+        const bool ok = (benchmarkAvgBlockUs < 240.0);
+        checks.push_back({
+            "v02_cpu_single_core_48k_256_fdn", ok, benchmarkAvgBlockUs,
+            "< 240.0 us/block (4.5% RT budget, 8ch FDN full chain)",
+            "avg_us=" + std::to_string(benchmarkAvgBlockUs)
+        });
+    }
+
+    return writeSummaryAndReturn(outDir, "v0.2", benchmarkAvgBlockUs, checks);
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
 
-    std::string stage = "v0.1";
+    std::string stage = "v0.2";
     std::string outDirStr = "build/qa_out";
 
     for (int i = 1; i < argc; ++i)
@@ -1100,8 +1704,10 @@ int main(int argc, char* argv[])
         return runPhase0(outDir);
     if (stage == "v0.1")
         return runV01(outDir);
+    if (stage == "v0.2")
+        return runV02(outDir);
 
     std::cerr << "[ERROR] Stage '" << stage
-              << "' is not implemented yet. Currently built at v0.1; run with --stage phase0 or --stage v0.1.\n";
+              << "' is not implemented yet. Currently built at v0.2; run with --stage phase0, v0.1, or v0.2.\n";
     return 2;
 }

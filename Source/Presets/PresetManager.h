@@ -57,7 +57,15 @@ struct PresetData
     const juce::String modeBadge = getModeBilingualBadge(p.getModeIndex());
     const float decay = p.getDecaySec();
     const juce::String decayStr = juce::String(decay, decay >= 10.0f ? 0 : 1) + "s";
-    return p.name + "   [" + modeBadge + " · " + decayStr + "]";
+    return p.name + " - " + modeBadge + juce::String::fromUTF8(" · ") + decayStr;
+}
+
+[[nodiscard]] inline juce::String formatPresetMenuTwoColumn(const PresetData& p)
+{
+    const juce::String modeBadge = getModeBilingualBadge(p.getModeIndex());
+    const float decay = p.getDecaySec();
+    const juce::String decayStr = juce::String(decay, decay >= 10.0f ? 0 : 1) + "s";
+    return p.name + "\t" + modeBadge + juce::String::fromUTF8(" · ") + decayStr;
 }
 
 class PresetManager final
@@ -226,10 +234,11 @@ public:
     }
 
 private:
-    static PresetData makeFactory(const char* utf8Name, const char* utf8Category, const char* utf8Desc,
+    static PresetData makeFactory(int modeIdx, const char* utf8Name, const char* utf8Category, const char* utf8Desc,
                                   float mixPct, float preDelayMs, int preDelaySync,
                                   float decaySec, float sizePct, float dampPct, float modPct,
-                                  float lowCutHz, float highCutHz, float duckPct, int colorMode)
+                                  float lowCutHz, float highCutHz, float duckPct, int colorMode,
+                                  float widthPct = 100.0f)
     {
         PresetData p;
         p.schemaVersion = kCurrentSchemaVersion;
@@ -238,7 +247,7 @@ private:
         p.description   = juce::String::fromUTF8(utf8Desc);
         p.isFactory     = true;
         p.params = {
-            { kModeParamId,         0.0f }, // Plate
+            { kModeParamId,         static_cast<float>(modeIdx) },
             { kMixParamId,          mixPct },
             { kPreDelayMsParamId,   preDelayMs },
             { kPreDelaySyncParamId, static_cast<float>(preDelaySync) },
@@ -250,7 +259,8 @@ private:
             { kHighCutHzParamId,    highCutHz },
             { kDuckingParamId,      duckPct },
             { kColorModeParamId,    static_cast<float>(colorMode) },
-            { kFreezeParamId,       0.0f }
+            { kFreezeParamId,       0.0f },
+            { kWidthParamId,        widthPct }
         };
         return p;
     }
@@ -258,36 +268,73 @@ private:
     void buildFactoryPresets()
     {
         factoryPresets.clear();
-        // 6 evidence-based v0.1 Plate presets with natural Chinese names (space badge shown in UI)
+        // 12 evidence-based v0.2 factory presets covering all 6 spaces (Plate + Room/Chamber/Hall/Cathedral/Space)
+        // Plain, concise Chinese names (no redundant space/tail adjectives; menu suffix shows `- 空间 · 时长`).
+
+        // --- 主唱与和声 (4) ---
         factoryPresets.push_back(makeFactory(
-            "贴耳主唱", "主唱与和声",
-            "贴耳主唱 [板式 Plate]：参考 EMT 140 流行人声板；28 ms 预延迟让开辅音咬字，160 Hz 低切去浑浊，35% 智能闪避保持人声贴耳。",
-            24.0f, 28.0f, 0, 2.10f, 55.0f, 42.0f, 28.0f, 160.0f, 9500.0f, 35.0f, 1));
+            0 /* Plate */, "贴耳主唱", "主唱与和声",
+            "贴耳主唱 - 板式 Plate：参考 EMT 140 流行人声板；28 ms 预延迟让开咬字，160 Hz 低切去浑浊，35% 闪避保持人声贴耳。",
+            24.0f, 28.0f, 0, 2.10f, 55.0f, 42.0f, 28.0f, 160.0f, 9500.0f, 35.0f, 1, 100.0f));
 
         factoryPresets.push_back(makeFactory(
-            "抒情长尾主唱", "主唱与和声",
-            "抒情长尾主唱 [板式 Plate]：参考华语抒情副歌人声；45 ms 预延迟拉出前后纵深，7.8 kHz 高切避开齿音，45% 闪避让句尾停顿丝滑浮出。",
-            32.0f, 45.0f, 0, 3.40f, 70.0f, 52.0f, 35.0f, 180.0f, 7800.0f, 45.0f, 1));
+            0 /* Plate */, "抒情主唱", "主唱与和声",
+            "抒情主唱 - 板式 Plate：参考华语抒情副歌人声；45 ms 预延迟拉出纵深，7.8 kHz 高切避开齿音，45% 闪避让句尾丝滑浮出。",
+            32.0f, 45.0f, 0, 3.40f, 70.0f, 52.0f, 35.0f, 180.0f, 7800.0f, 45.0f, 1, 105.0f));
 
         factoryPresets.push_back(makeFactory(
-            "弹性军鼓", "鼓组与打击",
-            "弹性军鼓 [板式 Plate]：参考流行摇滚军鼓短板；12 ms 预延迟护住鼓皮瞬态，1.15 s 紧凑收尾不抢下一拍，清澈染色保留明亮弹性。",
-            22.0f, 12.0f, 0, 1.15f, 40.0f, 35.0f, 20.0f, 140.0f, 11000.0f, 0.0f, 0));
+            2 /* Chamber */, "温暖人声", "主唱与和声",
+            "温暖人声 - 混响室 Chamber：参考 Abbey Road 混响室；1.6 s 中频致密温暖 + 92% 凝聚宽度，适合 R&B / Neo-Soul 人声。",
+            26.0f, 22.0f, 0, 1.60f, 52.0f, 48.0f, 26.0f, 150.0f, 8500.0f, 25.0f, 1, 92.0f));
 
         factoryPresets.push_back(makeFactory(
-            "80s 复古合成器", "合成器与键盘",
-            "80s 复古合成器 [板式 Plate]：参考 Synthwave 复古数字板；1/16 节拍预延迟贴合律动，复古染色柔化 7 kHz 以上，55% 调制营造微合唱宽广感。",
-            38.0f, 20.0f, 3 /* 1/16 */, 2.80f, 65.0f, 55.0f, 55.0f, 120.0f, 7000.0f, 15.0f, 2));
+            3 /* Hall */, "副歌主唱", "主唱与和声",
+            "副歌主唱 - 大厅 Hall：参考 Lexicon 480L 大厅人声；42 ms 预延迟拉开空间，115% 立体声铺开，40% 闪避防止副歌糊词。",
+            30.0f, 42.0f, 0, 2.90f, 68.0f, 50.0f, 38.0f, 170.0f, 8200.0f, 40.0f, 1, 115.0f));
+
+        // --- 鼓组与打击 (2) ---
+        factoryPresets.push_back(makeFactory(
+            0 /* Plate */, "弹性军鼓", "鼓组与打击",
+            "弹性军鼓 - 板式 Plate：参考流行摇滚军鼓短板；12 ms 预延迟护住鼓皮瞬态，1.15 s 紧凑收尾不抢下一拍。",
+            22.0f, 12.0f, 0, 1.15f, 40.0f, 35.0f, 20.0f, 140.0f, 11000.0f, 0.0f, 0, 95.0f));
 
         factoryPresets.push_back(makeFactory(
-            "人声发送轨", "发送轨通用",
-            "人声发送轨 [板式 Plate]：标准 Ableton Return 轨配置；100% 全湿输出 + Abbey Road 式 150 Hz–10 kHz 滤波，挂在发送轨直接推 Send 即可。",
-            100.0f, 25.0f, 0, 2.20f, 55.0f, 40.0f, 25.0f, 150.0f, 10000.0f, 0.0f, 0));
+            1 /* Room */, "鼓组总线", "鼓组与打击",
+            "鼓组总线 - 房间 Room：参考录音棚鼓房环境麦；6 ms 贴身早期反射 + 0.65 s 干脆收尾 + 85% 居中聚拢，把整套鼓粘成一体。",
+            18.0f, 6.0f, 0, 0.65f, 42.0f, 36.0f, 16.0f, 110.0f, 12000.0f, 0.0f, 0, 85.0f));
+
+        // --- 合成器与键盘 (3) ---
+        factoryPresets.push_back(makeFactory(
+            1 /* Room */, "原声乐器", "合成器与键盘",
+            "原声乐器 - 房间 Room：适合钢琴、电钢与木吉他；14 ms 预延迟 + 0.95 s 温暖吸收，为干涩音源补上自然录棚空间。",
+            22.0f, 14.0f, 0, 0.95f, 52.0f, 48.0f, 22.0f, 95.0f, 10500.0f, 0.0f, 1, 96.0f));
 
         factoryPresets.push_back(makeFactory(
-            "深空星河铺底", "氛围与特色",
-            "深空星河铺底 [板式 Plate]：适合 Emo / 段落衔接氛围铺底；6.5 s 绵长尾音 + 88% 大空间 + 60 ms 预延迟，配合一键冻结可直接定格成氛围 Pad。",
-            52.0f, 60.0f, 0, 6.50f, 88.0f, 30.0f, 48.0f, 110.0f, 12000.0f, 25.0f, 1));
+            0 /* Plate */, "80s 合成器", "合成器与键盘",
+            "80s 合成器 - 板式 Plate：参考 Synthwave 复古数字板；1/16 节拍预延迟贴合律动，复古染色柔化 7 kHz 以上，55% 调制微合唱感。",
+            38.0f, 20.0f, 3 /* 1/16 */, 2.80f, 65.0f, 55.0f, 55.0f, 120.0f, 7000.0f, 15.0f, 2, 115.0f));
+
+        factoryPresets.push_back(makeFactory(
+            4 /* Cathedral */, "弦乐钢琴", "合成器与键盘",
+            "弦乐钢琴 - 教堂 Cathedral：适合弦乐、电影钢琴与管风琴；5.2 s 石质长残响 + 58% 高频阻尼温润不刺耳 + 125% 宽声场。",
+            42.0f, 50.0f, 0, 5.20f, 82.0f, 58.0f, 42.0f, 130.0f, 7500.0f, 20.0f, 1, 125.0f));
+
+        // --- 氛围与特色 (2) ---
+        factoryPresets.push_back(makeFactory(
+            0 /* Plate */, "氛围铺底", "氛围与特色",
+            "氛围铺底 - 板式 Plate：适合 Emo / 段落衔接铺底；6.5 s 长尾 + 88% 大空间 + 60 ms 预延迟，配合一键冻结可定格成氛围 Pad。",
+            52.0f, 60.0f, 0, 6.50f, 88.0f, 30.0f, 48.0f, 110.0f, 12000.0f, 25.0f, 1, 120.0f));
+
+        factoryPresets.push_back(makeFactory(
+            5 /* Space */, "环境铺底", "氛围与特色",
+            "环境铺底 - 深空 Space：四级 Hadamard 超密扩散；8.5 s 无边界绵延尾音 + 135% 环绕宽度，适合 Dream-Pop / Ambient。",
+            58.0f, 65.0f, 0, 8.50f, 92.0f, 28.0f, 55.0f, 100.0f, 14000.0f, 20.0f, 0, 135.0f));
+
+        // --- 发送轨通用 (1) ---
+        factoryPresets.push_back(makeFactory(
+            0 /* Plate */, "人声发送轨", "发送轨通用",
+            "人声发送轨 - 板式 Plate：标准 Ableton Return 轨配置；100% 全湿输出 + Abbey Road 式 150 Hz–10 kHz 滤波，挂发送轨直接推 Send。",
+            100.0f, 25.0f, 0, 2.20f, 55.0f, 40.0f, 25.0f, 150.0f, 10000.0f, 0.0f, 0, 100.0f));
     }
 
     std::vector<PresetData> factoryPresets;

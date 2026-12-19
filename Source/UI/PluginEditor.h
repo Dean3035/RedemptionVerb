@@ -47,9 +47,13 @@ private:
     void setupControls();
     void syncUiFromProcessorState();
 
+    void openModeMenu();
     void openZoomMenu();
     void openSyncMenu();
     void openPresetMenu();
+    [[nodiscard]] juce::PopupMenu::Options makeHudMenuOptions(juce::Component& trigger,
+                                                              int minWidth,
+                                                              bool preferDownwards = true);
     void promptSaveUserPreset();
     void updatePreDelayDisplay();
     void updateFreezeButtonLabel();
@@ -75,7 +79,7 @@ private:
     bool lastVisibleState = false;
 
     // Top HUD controls
-    juce::ComboBox modeCombo;
+    juce::TextButton modeButton;
     std::array<juce::TextButton, 3> colorButtons;
     juce::TextButton presetButton;
     juce::TextButton slotAButton;
@@ -113,6 +117,7 @@ private:
     std::unique_ptr<SliderAttachment> lowCutAtt;
     std::unique_ptr<SliderAttachment> highCutAtt;
     std::unique_ptr<SliderAttachment> modDepthAtt;
+    std::unique_ptr<SliderAttachment> widthAtt;
     std::unique_ptr<ButtonAttachment> freezeAtt;
 
     juce::String activeHoverHint;
@@ -126,10 +131,11 @@ private:
     juce::Rectangle<int> footerBounds;
 
     // Smoothed live UI telemetry (fed strictly from lock-free processor atomics)
-    float displayOutPeak    = 0.0f;
-    float displayDuckGrDb   = 0.0f;
-    float clipHoldIntensity = 0.0f;
-    float animPhase         = 0.0f;
+    float displayOutPeak     = 0.0f;
+    float displayDuckGrDb    = 0.0f;
+    float displayCorrelation = 1.0f;
+    float clipHoldIntensity  = 0.0f;
+    float animPhase          = 0.0f;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(RedemptionVerbEditor)
 };

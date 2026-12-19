@@ -7,25 +7,47 @@
 
 #include "AudioGuardrails.h"
 #include "IReverbEngine.h"
+#include "ModernFDNEngine.h"
 
 namespace redemption::dsp
 {
 
-// Multi-engine switcher container with:
-// - 20 ms click-free raised-cosine crossfade between active & outgoing engine slots
+// Multi-engine switcher container with Dual FDN Instance Slots (Slot A / Slot B):
+// - Guarantees true 20 ms click-free raised-cosine crossfade even between FDN modes (e.g. room <-> hall)
+//   without ever mutating delay-line lengths in-place during playback
 // - pendingMode queue (never interrupts an ongoing crossfade; starts next 20 ms fade immediately after)
 // - Bounded synchronous reset() (< 50 us) of outgoing engine before slot reuse
-// - Lock-free auto-unfreeze with rising-edge latch on mode change (sets atomic pendingFreezeReset
-//   for Processor-side Timer to clear APVTS freeze parameter without blocking processBlock)
+// - Unified per-mode loudness calibration gain table (`modeMakeupGainDb`)
+// - Lock-free auto-unfreeze with rising-edge latch on mode change (sets atomic pendingFreezeReset)
 class EngineSwitcher final
 {
 public:
     static constexpr double kCrossfadeSeconds = 0.020;
 
-    void registerEngineForMode(int modeIndex, IReverbEngine* engine) noexcept
+    void setEngines(IReverbEngine* plate,
+                    ModernFDNEngine* fdnA,
+                    ModernFDNEngine* fdnB,
+                    IReverbEngine* shimmer = nullptr,
+                    IReverbEngine* nonlin  = nullptr) noexcept
+    {
+        plateEngine   = plate;
+        fdnSlotA      = fdnA;
+        fdnSlotB      = fdnB;
+        shimmerEngine = shimmer;
+        nonlinEngine  = nonlin;
+    }
+
+    void setModeMakeupGainDb(int modeIndex, float db) noexcept
     {
         if (modeIndex >= 0 && modeIndex < kTotalModeSlots)
-            modeToEngine[static_cast<size_t>(modeIndex)] = engine;
+            modeMakeupGainDb[static_cast<size_t>(modeIndex)] = db;
+    }
+
+    [[nodiscard]] float getModeMakeupGainDb(int modeIndex) const noexcept
+    {
+        if (modeIndex >= 0 && modeIndex < kTotalModeSlots)
+            return modeMakeupGainDb[static_cast<size_t>(modeIndex)];
+        return 0.0f;
     }
 
     void prepare(double sampleRate, int maxSubBlockSize)
@@ -33,49 +55,32 @@ public:
         sr = sampleRate > 0.0 ? sampleRate : 48000.0;
         fadeLengthSamples = std::max(1, static_cast<int>(std::lround(sr * kCrossfadeSeconds)));
 
-        // Prepare each unique registered engine instance once
-        std::array<IReverbEngine*, kTotalModeSlots> prepared {};
-        int preparedCount = 0;
-        for (auto* eng : modeToEngine)
-        {
-            if (eng == nullptr)
-                continue;
-            bool seen = false;
-            for (int i = 0; i < preparedCount; ++i)
-                if (prepared[static_cast<size_t>(i)] == eng) { seen = true; break; }
-            if (! seen)
-            {
-                eng->prepare(sr, maxSubBlockSize);
-                prepared[static_cast<size_t>(preparedCount++)] = eng;
-            }
-        }
+        if (plateEngine   != nullptr) plateEngine->prepare(sr, maxSubBlockSize);
+        if (fdnSlotA      != nullptr) fdnSlotA->prepare(sr, maxSubBlockSize);
+        if (fdnSlotB      != nullptr) fdnSlotB->prepare(sr, maxSubBlockSize);
+        if (shimmerEngine != nullptr) shimmerEngine->prepare(sr, maxSubBlockSize);
+        if (nonlinEngine  != nullptr) nonlinEngine->prepare(sr, maxSubBlockSize);
 
         reset();
     }
 
     void reset() noexcept
     {
-        std::array<IReverbEngine*, kTotalModeSlots> cleared {};
-        int clearedCount = 0;
-        for (auto* eng : modeToEngine)
-        {
-            if (eng == nullptr)
-                continue;
-            bool seen = false;
-            for (int i = 0; i < clearedCount; ++i)
-                if (cleared[static_cast<size_t>(i)] == eng) { seen = true; break; }
-            if (! seen)
-            {
-                eng->reset();
-                cleared[static_cast<size_t>(clearedCount++)] = eng;
-            }
-        }
+        if (plateEngine   != nullptr) plateEngine->reset();
+        if (fdnSlotA      != nullptr) fdnSlotA->reset();
+        if (fdnSlotB      != nullptr) fdnSlotB->reset();
+        if (shimmerEngine != nullptr) shimmerEngine->reset();
+        if (nonlinEngine  != nullptr) nonlinEngine->reset();
 
-        activeMode   = 0;
-        outgoingMode = -1;
-        pendingMode  = -1;
-        fading       = false;
-        fadePos      = 0;
+        activeMode     = 0;
+        outgoingMode   = -1;
+        pendingMode    = -1;
+        activeEngine   = plateEngine;
+        outgoingEngine = nullptr;
+        fading         = false;
+        fadePos        = 0;
+        initialized    = false;
+
         freezeRisingEdgeLatch = false;
         pendingFreezeReset.store(false, std::memory_order_relaxed);
     }
@@ -95,8 +100,18 @@ public:
     {
         const int targetMode = std::clamp(requestedSafeMode, 0, kTotalModeSlots - 1);
 
-        // Handle mode transition request + pendingMode queue
-        if (! fading)
+        // Snap cleanly to requested initial mode on first sub-block after prepare()/reset()
+        if (! initialized)
+        {
+            initialized = true;
+            activeMode = targetMode;
+            activeEngine = acquireFreshEngineForMode(targetMode, nullptr);
+            outgoingMode = -1;
+            outgoingEngine = nullptr;
+            fading = false;
+            fadePos = 0;
+        }
+        else if (! fading)
         {
             if (targetMode != activeMode)
                 beginCrossfadeTo(targetMode, incomingParams.freeze);
@@ -107,8 +122,7 @@ public:
                 pendingMode = targetMode;
         }
 
-        // Rising-edge latch for freeze after a mode switch:
-        // Ignore stale freeze==true until audio thread observes freeze==false from APVTS reset.
+        // Rising-edge latch for freeze after a mode switch
         EngineParams effectiveParams = incomingParams;
         if (freezeRisingEdgeLatch)
         {
@@ -118,42 +132,38 @@ public:
                 effectiveParams.freeze = false;
         }
 
-        IReverbEngine* activeEng = modeToEngine[static_cast<size_t>(activeMode)];
-        if (activeEng == nullptr)
+        if (activeEngine == nullptr)
         {
             for (int i = 0; i < numSamples; ++i)
-            {
-                outL[i] = 0.0f;
-                outR[i] = 0.0f;
-            }
+                outL[i] = outR[i] = 0.0f;
             return;
         }
 
-        if (! fading || outgoingMode < 0 || modeToEngine[static_cast<size_t>(outgoingMode)] == nullptr
-            || modeToEngine[static_cast<size_t>(outgoingMode)] == activeEng)
+        const float gainActive = dbToLinear(modeMakeupGainDb[static_cast<size_t>(activeMode)]
+                                            + activeEngine->getMakeupGainDb());
+
+        if (! fading || outgoingEngine == nullptr || outgoingEngine == activeEngine)
         {
-            activeEng->processSubBlock(inL, inR, outL, outR, numSamples, effectiveParams);
-            const float gain = std::pow(10.0f, activeEng->getMakeupGainDb() / 20.0f);
-            if (std::abs(gain - 1.0f) > 1.0e-5f)
+            activeEngine->processSubBlock(inL, inR, outL, outR, numSamples, effectiveParams);
+            if (std::abs(gainActive - 1.0f) > 1.0e-5f)
             {
                 for (int i = 0; i < numSamples; ++i)
                 {
-                    outL[i] *= gain;
-                    outR[i] *= gain;
+                    outL[i] *= gainActive;
+                    outR[i] *= gainActive;
                 }
             }
             return;
         }
 
-        // Active 20 ms dual-engine crossfade
-        IReverbEngine* outEng = modeToEngine[static_cast<size_t>(outgoingMode)];
-        activeEng->processSubBlock(inL, inR, bufNewL.data(), bufNewR.data(), numSamples, effectiveParams);
-        outEng->processSubBlock(inL, inR, bufOldL.data(), bufOldR.data(), numSamples, effectiveParams);
+        // Active 20 ms dual-slot crossfade
+        const float gainOld = dbToLinear(modeMakeupGainDb[static_cast<size_t>(outgoingMode)]
+                                         + outgoingEngine->getMakeupGainDb());
 
-        const float gainNew = std::pow(10.0f, activeEng->getMakeupGainDb() / 20.0f);
-        const float gainOld = std::pow(10.0f, outEng->getMakeupGainDb() / 20.0f);
+        activeEngine->processSubBlock(inL, inR, bufNewL.data(), bufNewR.data(), numSamples, effectiveParams);
+        outgoingEngine->processSubBlock(inL, inR, bufOldL.data(), bufOldR.data(), numSamples, effectiveParams);
+
         const float invFade = 1.0f / static_cast<float>(fadeLengthSamples);
-
         for (int i = 0; i < numSamples; ++i)
         {
             const float t = std::min(1.0f, static_cast<float>(fadePos) * invFade);
@@ -161,9 +171,9 @@ public:
             const float wOld = 1.0f - wNew;
 
             outL[i] = bufOldL[static_cast<size_t>(i)] * gainOld * wOld
-                    + bufNewL[static_cast<size_t>(i)] * gainNew * wNew;
+                    + bufNewL[static_cast<size_t>(i)] * gainActive * wNew;
             outR[i] = bufOldR[static_cast<size_t>(i)] * gainOld * wOld
-                    + bufNewR[static_cast<size_t>(i)] * gainNew * wNew;
+                    + bufNewR[static_cast<size_t>(i)] * gainActive * wNew;
 
             if (fadePos < fadeLengthSamples)
                 ++fadePos;
@@ -171,13 +181,14 @@ public:
 
         if (fadePos >= fadeLengthSamples)
         {
-            // Synchronously zero outgoing engine within bounded < 50 us budget before reuse
-            if (outEng != activeEng)
-                outEng->reset();
+            // Synchronously zero outgoing engine within bounded < 50 us budget before slot reuse
+            if (outgoingEngine != activeEngine)
+                outgoingEngine->reset();
 
-            outgoingMode = -1;
-            fading = false;
-            fadePos = 0;
+            outgoingEngine = nullptr;
+            outgoingMode   = -1;
+            fading         = false;
+            fadePos        = 0;
 
             if (pendingMode >= 0 && pendingMode != activeMode)
             {
@@ -193,6 +204,50 @@ public:
     }
 
 private:
+    static inline float dbToLinear(float db) noexcept
+    {
+        return std::pow(10.0f, db * 0.05f);
+    }
+
+    [[nodiscard]] IReverbEngine* acquireFreshEngineForMode(int targetMode, IReverbEngine* busyEngine) noexcept
+    {
+        if (targetMode == static_cast<int>(ReverbMode::Plate))
+        {
+            if (plateEngine != nullptr && plateEngine != busyEngine)
+                plateEngine->reset();
+            return plateEngine;
+        }
+
+        if (targetMode >= static_cast<int>(ReverbMode::Room)
+            && targetMode <= static_cast<int>(ReverbMode::Space))
+        {
+            // Choose the idle FDN slot (Slot A or Slot B) so FDN-to-FDN crossfades never share buffers!
+            ModernFDNEngine* chosen = (busyEngine == fdnSlotA) ? fdnSlotB : fdnSlotA;
+            if (chosen != nullptr)
+            {
+                chosen->setSpacePreset(makeFdnSpacePreset(targetMode));
+                chosen->reset();
+            }
+            return chosen;
+        }
+
+        if (targetMode == static_cast<int>(ReverbMode::Shimmer) && shimmerEngine != nullptr)
+        {
+            if (shimmerEngine != busyEngine)
+                shimmerEngine->reset();
+            return shimmerEngine;
+        }
+
+        if (targetMode == static_cast<int>(ReverbMode::Nonlin) && nonlinEngine != nullptr)
+        {
+            if (nonlinEngine != busyEngine)
+                nonlinEngine->reset();
+            return nonlinEngine;
+        }
+
+        return plateEngine;
+    }
+
     void beginCrossfadeTo(int nextMode, bool currentlyFrozen) noexcept
     {
         if (currentlyFrozen)
@@ -201,31 +256,39 @@ private:
             pendingFreezeReset.store(true, std::memory_order_relaxed);
         }
 
-        IReverbEngine* nextEng = modeToEngine[static_cast<size_t>(nextMode)];
-        IReverbEngine* prevEng = modeToEngine[static_cast<size_t>(activeMode)];
-        if (nextEng != nullptr && nextEng != prevEng)
-            nextEng->reset();
-
-        outgoingMode = activeMode;
-        activeMode   = nextMode;
-        fading       = (nextEng != prevEng);
-        fadePos      = 0;
+        IReverbEngine* nextEng = acquireFreshEngineForMode(nextMode, activeEngine);
+        outgoingEngine = activeEngine;
+        outgoingMode   = activeMode;
+        activeEngine   = nextEng;
+        activeMode     = nextMode;
+        fading         = (outgoingEngine != nullptr && activeEngine != nullptr && outgoingEngine != activeEngine);
+        fadePos        = 0;
     }
 
     double sr = 48000.0;
     int fadeLengthSamples = 960;
 
-    std::array<IReverbEngine*, kTotalModeSlots> modeToEngine {};
+    IReverbEngine*   plateEngine   = nullptr;
+    ModernFDNEngine* fdnSlotA      = nullptr;
+    ModernFDNEngine* fdnSlotB      = nullptr;
+    IReverbEngine*   shimmerEngine = nullptr;
+    IReverbEngine*   nonlinEngine  = nullptr;
+
+    std::array<float, kTotalModeSlots> modeMakeupGainDb { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
     std::array<float, kSubBlockSize> bufNewL {};
     std::array<float, kSubBlockSize> bufNewR {};
     std::array<float, kSubBlockSize> bufOldL {};
     std::array<float, kSubBlockSize> bufOldR {};
 
-    int activeMode   = 0;
-    int outgoingMode = -1;
-    int pendingMode  = -1;
+    int activeMode     = 0;
+    int outgoingMode   = -1;
+    int pendingMode    = -1;
+    IReverbEngine* activeEngine   = nullptr;
+    IReverbEngine* outgoingEngine = nullptr;
     bool fading      = false;
-    int fadePos      = 0;
+    bool initialized = false;
+    int  fadePos     = 0;
 
     bool freezeRisingEdgeLatch = false;
     std::atomic<bool> pendingFreezeReset { false };

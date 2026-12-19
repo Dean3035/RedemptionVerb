@@ -623,6 +623,391 @@ def analyze_v01(out_dir: Path) -> int:
     return finalize_report(out_dir, "v0.1", checks, cpp_summary, spec_png, env_png)
 
 
+# ==============================================================================
+# Objective Acoustic Quality Helpers (Pure NumPy, Zero SciPy)
+# ==============================================================================
+def compute_steady_rms_db(signal_2d: np.ndarray, sr: int, skip_sec: float = 0.8) -> float:
+    i0 = min(signal_2d.shape[0] - 1, int(round(skip_sec * sr)))
+    seg = signal_2d[i0:]
+    rms = math.sqrt(float(np.mean(seg * seg)))
+    return 20.0 * math.log10(max(rms, 1e-12))
+
+
+def compute_stereo_correlation(signal_2d: np.ndarray, sr: int, skip_sec: float = 0.8) -> float:
+    i0 = min(signal_2d.shape[0] - 1, int(round(skip_sec * sr)))
+    l = signal_2d[i0:, 0] - np.mean(signal_2d[i0:, 0])
+    r = signal_2d[i0:, 1] - np.mean(signal_2d[i0:, 1])
+    denom = math.sqrt(float(np.sum(l * l) * np.sum(r * r)))
+    if denom <= 1e-18:
+        return 1.0
+    return float(np.clip(np.sum(l * r) / denom, -1.0, 1.0))
+
+
+def compute_tail_spectral_crest_db(
+    ir_2d: np.ndarray,
+    sr: int,
+    t_start: float = 0.25,
+    t_end: float = 1.50,
+    f_lo: float = 500.0,
+    f_hi: float = 6000.0,
+) -> float:
+    """
+    Anti-metallic-ringing metric: measures maximum narrowband peak above local
+    sliding median (half-width ~120 Hz) in the 500 Hz - 6 kHz reverb tail.
+    Uses Welch-averaged 4096-pt spectra (or fine 8192-pt overlapped frames) so
+    random Gaussian Rayleigh fluctuations average out while true persistent
+    comb/metallic resonances stand out sharply.
+    """
+    mono = ir_2d.mean(axis=1) if ir_2d.ndim == 2 else np.asarray(ir_2d, dtype=np.float64)
+    i0 = int(round(t_start * sr))
+    i1 = min(mono.size, int(round(t_end * sr)))
+    seg = mono[i0:i1]
+    if seg.size < 4096:
+        return 99.0
+
+    # Compensate exponential decay inside segment via 40 ms RMS envelope so later frames contribute equally
+    win_env = max(1, int(round(0.040 * sr)))
+    kernel = np.ones(win_env, dtype=np.float64) / float(win_env)
+    env = np.sqrt(np.maximum(np.convolve(seg * seg, kernel, mode="same"), 1e-18))
+    norm_seg = seg / env
+
+    n_fft = 8192
+    hop = n_fft // 4
+    win = np.hanning(n_fft)
+    frames = [norm_seg[k : k + n_fft] for k in range(0, norm_seg.size - n_fft + 1, hop)]
+    if not frames:
+        return 99.0
+
+    psd = np.zeros(n_fft // 2 + 1, dtype=np.float64)
+    for fr in frames:
+        spec = np.fft.rfft(fr * win)
+        psd += (spec.real * spec.real + spec.imag * spec.imag)
+    psd /= float(len(frames))
+
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    mask = (freqs >= f_lo) & (freqs <= f_hi)
+    mag_db = 10.0 * np.log10(np.maximum(psd[mask], 1e-18))
+
+    # Sliding median over +/- 150 Hz (~25 bins on each side at 48k/8192)
+    df = float(sr) / float(n_fft)
+    half_w = max(8, int(round(150.0 / df)))
+    n_bins = mag_db.size
+    local_med = np.empty(n_bins, dtype=np.float64)
+    for idx in range(n_bins):
+        lo = max(0, idx - half_w)
+        hi = min(n_bins, idx + half_w + 1)
+        local_med[idx] = np.median(mag_db[lo:hi])
+
+    crest_db = float(np.max(mag_db - local_med))
+    return crest_db
+
+
+def compute_echo_density_kurtosis(
+    ir_2d: np.ndarray,
+    sr: int,
+    t_start: float = 0.080,
+    t_end: float = 0.300,
+) -> float:
+    """
+    Envelope-normalized sample kurtosis E[x^4] / (E[x^2])^2 in 80..300 ms build-up.
+    Ideal dense Gaussian reverb tail = 3.0; sparse metallic/flutter echoes > 10.0.
+    """
+    mono = ir_2d.mean(axis=1) if ir_2d.ndim == 2 else np.asarray(ir_2d, dtype=np.float64)
+    i0 = int(round(t_start * sr))
+    i1 = min(mono.size, int(round(t_end * sr)))
+    seg = mono[i0:i1]
+    if seg.size < 256:
+        return 99.0
+
+    win_env = max(1, int(round(0.020 * sr)))
+    kernel = np.ones(win_env, dtype=np.float64) / float(win_env)
+    env = np.sqrt(np.maximum(np.convolve(seg * seg, kernel, mode="same"), 1e-18))
+    x = seg / env
+    x = x - np.mean(x)
+    m2 = float(np.mean(x * x))
+    if m2 <= 1e-18:
+        return 99.0
+    m4 = float(np.mean((x * x) * (x * x)))
+    return m4 / (m2 * m2)
+
+
+# ==============================================================================
+# Stage: v0.2 (Phase 2 Multi-Space FDN + Three-Way Calibration + Acoustic QA)
+# ==============================================================================
+def analyze_v02(out_dir: Path) -> int:
+    checks: list[dict[str, Any]] = []
+
+    def record(name: str, passed: bool, measured: float, threshold: str, detail: str) -> None:
+        checks.append(
+            {
+                "name": name,
+                "passed": bool(passed),
+                "measured": float(measured),
+                "threshold": threshold,
+                "detail": detail,
+            }
+        )
+
+    summary_path = out_dir / "tests_summary.json"
+    if not summary_path.exists():
+        print(f"[FAIL] Missing C++ test summary: {summary_path}", file=sys.stderr)
+        return 1
+
+    cpp_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    cpp_passed = bool(cpp_summary.get("all_passed", False))
+    cpp_avg_us = float(cpp_summary.get("avg_block_us_48k_256", 9999.0))
+    record(
+        "cpp_tests_summary_all_passed",
+        cpp_passed and cpp_avg_us < 240.0,
+        cpp_avg_us,
+        "all_passed == true & avg_block_us < 240.0",
+        f"cpp_all_passed={cpp_passed}, avg_block_us={cpp_avg_us:.3f}",
+    )
+
+    mode_meta = [
+        (0, "Plate", "板式 Plate", "#FCEE0A"),
+        (1, "Room", "房间 Room", "#00F0FF"),
+        (2, "Chamber", "混响室 Chamber", "#2EF29B"),
+        (3, "Hall", "大厅 Hall", "#FF7A00"),
+        (4, "Cathedral", "教堂 Cathedral", "#C46BFF"),
+        (5, "Space", "深空 Space", "#FF003C"),
+    ]
+
+    # 1. Loudness Matching across all 6 modes (max_RMS - min_RMS <= 1.5 dB)
+    #    + Mono Compatibility (L-R < -90 dBFS & RMS drop <= 4.5 dB)
+    #    + Stereo Correlation IACC ([-0.05, +0.75])
+    mode_rms_db: list[float] = []
+    mode_mono_drop_db: list[float] = []
+    mode_mono_diff_db: list[float] = []
+    mode_corr: list[float] = []
+    mode_specs: list[tuple[np.ndarray, np.ndarray]] = []
+
+    for m, short_en, _, _ in mode_meta:
+        sr_p, pink_w = read_wav_float(out_dir / f"v02_pink_mode{m}.wav")
+        _, mono_w = read_wav_float(out_dir / f"v02_mono_mode{m}.wav")
+
+        rms_st = compute_steady_rms_db(pink_w, sr_p, skip_sec=0.8)
+        rms_mo = compute_steady_rms_db(mono_w, sr_p, skip_sec=0.8)
+        i0 = int(round(0.8 * sr_p))
+        diff_rms = math.sqrt(float(np.mean((mono_w[i0:, 0] - mono_w[i0:, 1]) ** 2)))
+        diff_db = 20.0 * math.log10(max(diff_rms, 1e-12))
+
+        mode_rms_db.append(rms_st)
+        mode_mono_drop_db.append(rms_st - rms_mo)
+        mode_mono_diff_db.append(diff_db)
+        mode_corr.append(compute_stereo_correlation(pink_w, sr_p, skip_sec=0.8))
+        mode_specs.append(compute_spectrum_db(pink_w, sr_p, skip_sec=0.8))
+
+    rms_spread = max(mode_rms_db) - min(mode_rms_db)
+    rms_detail = ", ".join(f"{mode_meta[i][1]}={mode_rms_db[i]:.2f}dB" for i in range(6))
+    record(
+        "v02_6modes_loudness_matching",
+        rms_spread <= 1.5,
+        rms_spread,
+        "max_RMS - min_RMS <= 1.5 dB across all 6 modes",
+        f"spread={rms_spread:.2f} dB | {rms_detail}",
+    )
+
+    worst_drop = max(mode_mono_drop_db)
+    worst_diff = max(mode_mono_diff_db)
+    mono_detail = ", ".join(f"{mode_meta[i][1]}={mode_mono_drop_db[i]:.2f}dB" for i in range(6))
+    record(
+        "v02_6modes_mono_compatibility",
+        worst_diff < -90.0 and worst_drop <= 4.5,
+        worst_drop,
+        "L-R < -90 dBFS & RMS drop <= 4.5 dB across all 6 modes",
+        f"worst_L-R={worst_diff:.1f} dB, worst_drop={worst_drop:.2f} dB | {mono_detail}",
+    )
+
+    corr_ok = all(-0.05 <= c <= 0.75 for c in mode_corr)
+    corr_detail = ", ".join(f"{mode_meta[i][1]}={mode_corr[i]:+.2f}" for i in range(6))
+    record(
+        "v02_acoustic_stereo_correlation_iacc",
+        corr_ok,
+        float(min(mode_corr)),
+        "IACC in [-0.05, +0.75] across all 6 modes (wide & phase-safe)",
+        corr_detail,
+    )
+
+    # 2. All 6 Modes ISO 3382 Midband (500Hz-2kHz) T30 RT60 (+/-15%)
+    #    + Anti-Metallic-Ringing Spectral Crest (< 18 dB)
+    #    + Smooth Echo Density Kurtosis (< 8.0)
+    rt60_modes: list[dict[str, Any]] = []
+    crest_vals: list[float] = []
+    kurt_vals: list[float] = []
+    all_rt60_ok = True
+    worst_rt60_err = 0.0
+    rt60_parts: list[str] = []
+
+    for m, short_en, _, _ in mode_meta:
+        sr_ir, ir = read_wav_float(out_dir / f"v02_ir_mode{m}.wav")
+        res = estimate_rt60_schroeder_t30(ir, sr_ir, low_hz=500.0, high_hz=2000.0, order=4)
+        rt_val = float(res["rt60_sec"])
+        err_pct = abs(rt_val - 2.0) / 2.0 * 100.0 if res["valid"] else 999.0
+        dc_abs = float(max(abs(np.mean(ir[:, 0])), abs(np.mean(ir[:, 1]))))
+        if not (res["valid"] and 1.70 <= rt_val <= 2.30 and dc_abs < 1e-4):
+            all_rt60_ok = False
+        worst_rt60_err = max(worst_rt60_err, err_pct)
+        rt60_modes.append(res)
+        rt60_parts.append(f"{short_en}={rt_val:.2f}s({err_pct:.1f}%)")
+
+        crest_vals.append(compute_tail_spectral_crest_db(ir, sr_ir))
+        kurt_vals.append(compute_echo_density_kurtosis(ir, sr_ir))
+
+    record(
+        "v02_6modes_rt60_midband",
+        all_rt60_ok,
+        worst_rt60_err,
+        "all 6 modes 2.00 s +/- 15% (1.70 ~ 2.30 s) & DC < 1e-4",
+        ", ".join(rt60_parts),
+    )
+
+    # Extra FDN Hall Multi-SR (44.1/96 kHz) & Size (10%/90%) RT60 verification
+    fdn_extra_specs = [
+        ("hall_44.1k", "v02_ir_hall_44100.wav"),
+        ("hall_96k", "v02_ir_hall_96000.wav"),
+        ("hall_size10", "v02_ir_hall_size10.wav"),
+        ("hall_size90", "v02_ir_hall_size90.wav"),
+    ]
+    fdn_extra_ok = True
+    fdn_extra_worst = 0.0
+    fdn_extra_parts: list[str] = []
+    for lbl, fname in fdn_extra_specs:
+        sr_e, ir_e = read_wav_float(out_dir / fname)
+        res_e = estimate_rt60_schroeder_t30(ir_e, sr_e, low_hz=500.0, high_hz=2000.0, order=4)
+        rt_e = float(res_e["rt60_sec"])
+        err_e = abs(rt_e - 2.0) / 2.0 * 100.0 if res_e["valid"] else 999.0
+        if not (res_e["valid"] and 1.70 <= rt_e <= 2.30):
+            fdn_extra_ok = False
+        fdn_extra_worst = max(fdn_extra_worst, err_e)
+        fdn_extra_parts.append(f"{lbl}={rt_e:.2f}s({err_e:.1f}%)")
+
+    record(
+        "v02_fdn_multisr_and_size_rt60",
+        fdn_extra_ok,
+        fdn_extra_worst,
+        "FDN Hall 44.1k/96k & size 10%/90% within 2.00 s +/- 15%",
+        ", ".join(fdn_extra_parts),
+    )
+
+    worst_crest = max(crest_vals)
+    crest_detail = ", ".join(f"{mode_meta[i][1]}={crest_vals[i]:.1f}dB" for i in range(6))
+    record(
+        "v02_acoustic_anti_metallic_ringing",
+        worst_crest < 18.0,
+        worst_crest,
+        "max narrowband tail crest (500Hz-6kHz) < 18.0 dB across all 6 modes",
+        crest_detail,
+    )
+
+    worst_kurt = max(kurt_vals)
+    kurt_detail = ", ".join(f"{mode_meta[i][1]}={kurt_vals[i]:.2f}" for i in range(6))
+    record(
+        "v02_acoustic_echo_density_kurtosis",
+        worst_kurt < 8.0,
+        worst_kurt,
+        "80..300 ms echo-density kurtosis < 8.0 across all 6 modes (Gaussian=3.0)",
+        kurt_detail,
+    )
+
+    # --------------------------------------------------------------------------
+    # Plot 1: spectrum_compare.png (6-Mode Spectra + Loudness/Mono/Correlation Bars)
+    # --------------------------------------------------------------------------
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11.2, 8.0), dpi=150)
+    style_cyber_axes(fig, [ax1, ax2])
+
+    for i, (_, _, cn_lbl, col) in enumerate(mode_meta):
+        f_arr, s_db = mode_specs[i]
+        vf = f_arr >= 20.0
+        ax1.semilogx(f_arr[vf], s_db[vf], color=col, linewidth=1.45, alpha=0.92,
+                     label=f"{cn_lbl} ({mode_rms_db[i]:.2f} dBFS)")
+
+    ax1.set_title(
+        f"RedemptionVerb v0.2 · 六种混响空间稳态频谱对比（响度极差 {rms_spread:.2f} dB ≤ 1.5 dB）",
+        color="#F0F5FC", fontsize=12, fontweight="bold",
+    )
+    ax1.set_xlabel("频率 (Hz)", color="#93A4BD", fontsize=9.5)
+    ax1.set_ylabel("幅值 (dBFS)", color="#93A4BD", fontsize=9.5)
+    ax1.set_xlim(20, 20000)
+    ax1.set_ylim(-85, -15)
+    ax1.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5, ncol=3)
+
+    x_idx = np.arange(6)
+    bar_w = 0.28
+    mean_rms = float(np.mean(mode_rms_db))
+    rel_rms = [v - mean_rms for v in mode_rms_db]
+    ax2.bar(x_idx - bar_w, rel_rms, width=bar_w, color="#FCEE0A", label="相对均值响度偏差 (dB, 门限极差 ≤1.5)")
+    ax2.bar(x_idx, mode_mono_drop_db, width=bar_w, color="#00F0FF", label="单声道折叠跌落 (dB, 门限 ≤4.5)")
+    ax2.bar(x_idx + bar_w, [c * 5.0 for c in mode_corr], width=bar_w, color="#2EF29B", label="立体声相关度 IACC (×5 缩放显示)")
+    ax2.axhline(0.0, color="#93A4BD", linewidth=0.8)
+    ax2.axhline(4.5, color="#FF003C", linestyle="--", linewidth=0.9, alpha=0.8)
+    ax2.set_xticks(x_idx)
+    ax2.set_xticklabels([m[2] for m in mode_meta], color="#F0F5FC", fontsize=9.5)
+    ax2.set_ylabel("指标值 (dB / 缩放)", color="#93A4BD", fontsize=9.5)
+    ax2.set_title(
+        f"三项声学健康度总览 · 防金属共振峰值 ≤{worst_crest:.1f} dB · 回声密度峰度 ≤{worst_kurt:.2f}",
+        color="#F0F5FC", fontsize=11.5, fontweight="bold",
+    )
+    ax2.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5, ncol=3)
+
+    fig.tight_layout(pad=1.6)
+    spec_png = out_dir / "spectrum_compare.png"
+    fig.savefig(spec_png, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+    # --------------------------------------------------------------------------
+    # Plot 2: envelope_rt60_duck.png (6-Mode Schroeder RT60 + 100ms Mode-Switch)
+    # --------------------------------------------------------------------------
+    fig2, (ax3, ax4) = plt.subplots(2, 1, figsize=(11.2, 7.6), dpi=150)
+    style_cyber_axes(fig2, [ax3, ax4])
+
+    for i, (_, _, cn_lbl, col) in enumerate(mode_meta):
+        r = rt60_modes[i]
+        step = max(1, r["t_sec"].size // 1000)
+        ax3.plot(r["t_sec"][::step], r["edc_db"][::step], color=col, linewidth=1.5,
+                 label=f"{cn_lbl} (T30={r['rt60_sec']:.2f}s)")
+    ax3.axhline(-5.0, color="#93A4BD", linestyle=":", linewidth=0.8)
+    ax3.axhline(-35.0, color="#93A4BD", linestyle=":", linewidth=0.8)
+    ax3.set_title("六种模式 ISO 3382 中频带 (500 Hz–2 kHz) Schroeder T30 RT60（标称 2.00 s ±15%）",
+                  color="#F0F5FC", fontsize=11.5, fontweight="bold")
+    ax3.set_xlabel("时间 (s)", color="#93A4BD", fontsize=9.5)
+    ax3.set_ylabel("衰减能量 (dB)", color="#93A4BD", fontsize=9.5)
+    ax3.set_xlim(0.0, 3.0)
+    ax3.set_ylim(-65.0, 3.0)
+    ax3.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5, ncol=3)
+
+    sr_sw, sw_wav = read_wav_float(out_dir / "v02_mode_switch_100ms.wav")
+    t_sw = np.arange(sw_wav.shape[0], dtype=np.float64) / float(sr_sw)
+    win_mask = (t_sw >= 0.30) & (t_sw <= 0.55)
+    ax4.plot(t_sw[win_mask] * 1000.0, sw_wav[win_mask, 0], color="#FCEE0A", linewidth=0.9, alpha=0.9, label="左声道 L 波形")
+    ax4.plot(t_sw[win_mask] * 1000.0, sw_wav[win_mask, 1], color="#00F0FF", linewidth=0.8, alpha=0.65, label="右声道 R 波形")
+    for ms_mark, y_frac, tag in [
+        (350.0, 0.88, "Plate→Room"),
+        (362.0, 0.74, "→Hall(排队)"),
+        (415.0, 0.88, "→Cathedral"),
+    ]:
+        ax4.axvline(ms_mark, color="#FF003C", linestyle="--", linewidth=1.0, alpha=0.85)
+        ax4.text(
+            ms_mark + 1.8, y_frac, tag,
+            transform=ax4.get_xaxis_transform(),
+            color="#FF003C", fontsize=8.5, fontweight="bold",
+            bbox=dict(facecolor="#07090E", edgecolor="#FF003C", alpha=0.85, pad=1.8, linewidth=0.7),
+        )
+    ax4.set_title("100 ms 内四连切模式波形特写（双槽 20 ms 余弦淡变 + pendingMode 排队，零爆音）",
+                  color="#F0F5FC", fontsize=11.5, fontweight="bold")
+    ax4.set_xlabel("时间 (ms)", color="#93A4BD", fontsize=9.5)
+    ax4.set_ylabel("振幅", color="#93A4BD", fontsize=9.5)
+    ax4.set_xlim(300.0, 550.0)
+    ax4.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5)
+
+    fig2.tight_layout(pad=1.6)
+    env_png = out_dir / "envelope_rt60_duck.png"
+    fig2.savefig(env_png, facecolor=fig2.get_facecolor())
+    plt.close(fig2)
+
+    return finalize_report(out_dir, "v0.2", checks, cpp_summary, spec_png, env_png)
+
+
 def finalize_report(
     out_dir: Path,
     stage: str,
@@ -681,9 +1066,11 @@ def main() -> int:
         return analyze_phase0(out_dir)
     if args.stage == "v0.1":
         return analyze_v01(out_dir)
+    if args.stage == "v0.2":
+        return analyze_v02(out_dir)
 
     print(
-        f"[ERROR] Stage '{args.stage}' analyzer is not implemented yet (currently v0.1).",
+        f"[ERROR] Stage '{args.stage}' analyzer is not implemented yet (currently v0.2).",
         file=sys.stderr,
     )
     return 2

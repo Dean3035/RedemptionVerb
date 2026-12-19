@@ -66,6 +66,7 @@ RedemptionVerbEditor::RedemptionVerbEditor(RedemptionVerbProcessor& processor)
 
 RedemptionVerbEditor::~RedemptionVerbEditor()
 {
+    juce::PopupMenu::dismissAllActiveMenus();
     stopTimer();
     processorRef.setEditorVisible(false);
 
@@ -78,6 +79,7 @@ RedemptionVerbEditor::~RedemptionVerbEditor()
     lowCutAtt.reset();
     highCutAtt.reset();
     modDepthAtt.reset();
+    widthAtt.reset();
     freezeAtt.reset();
 
     setLookAndFeel(nullptr);
@@ -92,16 +94,13 @@ void RedemptionVerbEditor::setupControls()
     auto enterHint = [this](const juce::String& txt) { setHoverHint(txt); };
     auto exitHint  = [this]() { clearHoverHint(); };
 
-    // --- Top HUD: Mode selector (v0.1 UI exposes slot 0 板式 while APVTS keeps 8 fixed slots) ---
-    modeCombo.addItem(juce::String::fromUTF8("板式 Plate"), 1);
-    modeCombo.setSelectedId(1, juce::dontSendNotification);
-    modeCombo.setColour(juce::ComboBox::arrowColourId, colours::cyberYellow);
-    modeCombo.onChange = [this]()
-    {
-        if (auto* p = processorRef.getAPVTS().getParameter(kModeParamId))
-            p->setValueNotifyingHost(0.0f);
-    };
-    contentCanvas.addAndMakeVisible(modeCombo);
+    // --- Top HUD: Unified Cyberpunk HUD Dropdown Button for Mode (v0.2: 6 spaces 0..5) ---
+    modeButton.getProperties().set("hudDropdown", true);
+    modeButton.setColour(juce::TextButton::buttonColourId, colours::bgControl);
+    modeButton.setColour(juce::TextButton::buttonOnColourId, colours::cyberYellow);
+    modeButton.setColour(juce::TextButton::textColourOffId, colours::textPrimary);
+    modeButton.onClick = [this]() { openModeMenu(); };
+    contentCanvas.addAndMakeVisible(modeButton);
 
     // --- Top HUD: 3-way Color Mode segmented pills (LIVE bound to APVTS color_mode) ---
     const std::array<const char*, 3> colorLabels { "清澈", "温暖", "复古" };
@@ -129,9 +128,10 @@ void RedemptionVerbEditor::setupControls()
         contentCanvas.addAndMakeVisible(btn);
     }
 
-    // --- Top HUD: Preset Selector Button (6 Chinese factory presets + User .rvpreset Save/Delete) ---
+    // --- Top HUD: Preset Selector Button (12 Chinese factory presets + User .rvpreset Save/Delete) ---
+    presetButton.getProperties().set("hudDropdown", true);
     presetButton.setColour(juce::TextButton::buttonColourId, colours::bgControl);
-    presetButton.setColour(juce::TextButton::buttonOnColourId, colours::cyberYellow);
+    presetButton.setColour(juce::TextButton::buttonOnColourId, colours::neonCyan);
     presetButton.setColour(juce::TextButton::textColourOffId, colours::textPrimary);
     presetButton.onClick = [this]() { openPresetMenu(); };
     contentCanvas.addAndMakeVisible(presetButton);
@@ -183,6 +183,7 @@ void RedemptionVerbEditor::setupControls()
     };
 
     // --- Top HUD: Discrete Zoom Selector (85% .. 200%) ---
+    zoomButton.getProperties().set("hudDropdown", true);
     zoomButton.setColour(juce::TextButton::buttonColourId, colours::bgControl);
     zoomButton.setColour(juce::TextButton::buttonOnColourId, colours::neonCyan);
     zoomButton.setColour(juce::TextButton::textColourOffId, colours::neonCyan);
@@ -218,6 +219,7 @@ void RedemptionVerbEditor::setupControls()
     preDelayAtt = std::make_unique<SliderAttachment>(apvts, kPreDelayMsParamId, preDelayKnob->getSlider());
     preDelayKnob->getSlider().setDoubleClickReturnValue(true, 20.0);
 
+    syncPillButton.getProperties().set("hudDropdown", true);
     syncPillButton.setColour(juce::TextButton::buttonColourId, colours::bgCavity);
     syncPillButton.setColour(juce::TextButton::buttonOnColourId, colours::neonCyan);
     syncPillButton.setColour(juce::TextButton::textColourOffId, colours::neonCyan);
@@ -302,17 +304,19 @@ void RedemptionVerbEditor::setupControls()
     modDepthAtt = std::make_unique<SliderAttachment>(apvts, kModDepthParamId, modDepthKnob->getSlider());
     modDepthKnob->getSlider().setDoubleClickReturnValue(true, 30.0);
 
-    // Upcoming v0.2 / v0.3 slots clearly dimmed & disabled in v0.1 (no fake knobs)
+    // Live v0.2 M/S Stereo Width knob (0% mono .. 100% natural .. 150% expanded)
     widthKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("立体声宽度"),
-        juce::String::fromUTF8("立体声宽度（Phase 2 / v0.2 随多空间 FDN 引擎一起上线，当前固定 100% 自然立体声）。"),
+        juce::String::fromUTF8("立体声宽度 (M/S)：0% 为纯单声道，100% 为自然立体声，150% 进一步加宽；请结合右侧相位条监控单声道兼容。"),
         colours::neonCyan, 0.0, 150.0, 100.0, 75.0,
-        [](double v) { return juce::String(static_cast<int>(std::lround(v))) + "%"; },
-        "v0.2");
+        [](double v) { return juce::String(static_cast<int>(std::lround(v))) + "%"; });
     widthKnob->setHoverCallbacks(enterHint, exitHint);
-    widthKnob->getSlider().setEnabled(false);
+    widthKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*widthKnob);
+    widthAtt = std::make_unique<SliderAttachment>(apvts, kWidthParamId, widthKnob->getSlider());
+    widthKnob->getSlider().setDoubleClickReturnValue(true, 100.0);
 
+    // Upcoming v0.3 contextual extension slot clearly dimmed & disabled in v0.2
     bassMultKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("低频倍率"),
         juce::String::fromUTF8("低频倍率 / 上下文扩展槽（Phase 3 / v0.3 随 Shimmer / Nonlin 一起点亮）。"),
@@ -343,6 +347,13 @@ void RedemptionVerbEditor::setupControls()
 
 void RedemptionVerbEditor::syncUiFromProcessorState()
 {
+    // Sync mode button label from APVTS (safe-clamped to v0.2 enabled slots 0..5)
+    {
+        const int rawMode = processorRef.getRequestedModeIndex();
+        const int safeMode = redemption::dsp::resolveSafeModeIndex(rawMode, redemption::dsp::kMaxEnabledModeIndex);
+        modeButton.setButtonText(redemption::presets::getModeBilingualBadge(safeMode));
+    }
+
     // Sync color mode radio pills from APVTS
     if (const auto* raw = processorRef.getAPVTS().getRawParameterValue(redemption::presets::kColorModeParamId))
     {
@@ -351,8 +362,8 @@ void RedemptionVerbEditor::syncUiFromProcessorState()
             colorButtons[i].setToggleState(static_cast<int>(i) == idx, juce::dontSendNotification);
     }
 
-    // Sync Preset button text
-    presetButton.setButtonText(processorRef.getCurrentPresetName() + juce::String::fromUTF8(" ▾"));
+    // Sync Preset button text (chevron drawn cleanly by CyberLookAndFeel)
+    presetButton.setButtonText(processorRef.getCurrentPresetName());
 
     // Sync A/B & Mix Lock
     const int ab = processorRef.getActiveAbSlot();
@@ -372,10 +383,84 @@ void RedemptionVerbEditor::updateFreezeButtonLabel()
                                    : juce::String::fromUTF8("一键冻结\nFREEZE"));
 }
 
+juce::PopupMenu::Options RedemptionVerbEditor::makeHudMenuOptions(juce::Component& trigger,
+                                                                    int minWidth,
+                                                                    bool preferDownwards)
+{
+    // Anchor strictly in contentCanvas logical space with a uniform 4 px gap -> pixel-locked Y alignment!
+    auto localRect = contentCanvas.getLocalArea(&trigger, trigger.getLocalBounds());
+    if (preferDownwards)
+        localRect = localRect.withBottom(localRect.getBottom() + 4);
+    else
+        localRect = localRect.withY(localRect.getY() - 4);
+
+    const auto screenRect = contentCanvas.localAreaToGlobal(localRect);
+    return juce::PopupMenu::Options()
+        .withParentComponent(&contentCanvas)
+        .withTargetScreenArea(screenRect)
+        .withMinimumWidth(minWidth)
+        .withPreferredPopupDirection(preferDownwards
+                                         ? juce::PopupMenu::Options::PopupDirection::downwards
+                                         : juce::PopupMenu::Options::PopupDirection::upwards);
+}
+
+void RedemptionVerbEditor::openModeMenu()
+{
+    juce::PopupMenu menu;
+    menu.setLookAndFeel(&cyberLnf);
+
+    const int curMode = redemption::dsp::resolveSafeModeIndex(
+        processorRef.getRequestedModeIndex(), redemption::dsp::kMaxEnabledModeIndex);
+
+    menu.addSectionHeader(juce::String::fromUTF8("混响空间 // ENGINE"));
+
+    const std::array<std::pair<const char*, const char*>, 6> items {{
+        { "板式",   "Plate" },
+        { "房间",   "Room" },
+        { "混响室", "Chamber" },
+        { "大厅",   "Hall" },
+        { "教堂",   "Cathedral" },
+        { "深空",   "Space" }
+    }};
+    for (int i = 0; i < static_cast<int>(items.size()); ++i)
+    {
+        menu.addItem(i + 1,
+                     juce::String::fromUTF8(items[static_cast<size_t>(i)].first) + "\t"
+                         + items[static_cast<size_t>(i)].second,
+                     true,
+                     i == curMode);
+    }
+
+    menu.showMenuAsync(makeHudMenuOptions(modeButton, 186, true),
+                       [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this)](int choice)
+    {
+        if (safeThis == nullptr || choice <= 0)
+            return;
+
+        const int chosenIdx = juce::jlimit(0, redemption::dsp::kMaxEnabledModeIndex, choice - 1);
+        if (auto* p = safeThis->processorRef.getAPVTS().getParameter(redemption::presets::kModeParamId))
+            p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(chosenIdx)));
+
+        const std::array<const char*, 6> modeTips {{
+            "板式 Plate：经典 Jon Dattorro 8 字形金属板，瞬态致密贴耳，流行主唱与军鼓首选。",
+            "房间 Room：短距早期反射 + 紧凑 8 通道 FDN，适合鼓组粘合、钢琴与自然录棚空气感。",
+            "混响室 Chamber：参考 Abbey Road 混响室，丝滑温暖的中频密度，R&B / 复古人声利器。",
+            "大厅 Hall：宽阔音乐厅声场 + 自然中频扩散，适合抒情副歌主唱、吉他与流行铺底。",
+            "教堂 Cathedral：宏大石质穹顶残响 + 柔和石墙高频吸收，适合弦乐、管风琴与电影感大空间。",
+            "深空 Space：四级 Hadamard 超密云层扩散，弱化早期反射边界，打造无垠氛围铺底。"
+        }};
+        safeThis->syncUiFromProcessorState();
+        safeThis->setHoverHint(juce::String::fromUTF8(modeTips[static_cast<size_t>(chosenIdx)]));
+        safeThis->contentCanvas.repaint();
+    });
+}
+
 void RedemptionVerbEditor::openZoomMenu()
 {
     juce::PopupMenu menu;
     menu.setLookAndFeel(&cyberLnf);
+
+    menu.addSectionHeader(juce::String::fromUTF8("界面缩放 // ZOOM"));
 
     for (size_t i = 0; i < redemption::ui::kSupportedUiScales.size(); ++i)
     {
@@ -386,13 +471,13 @@ void RedemptionVerbEditor::openZoomMenu()
         const bool isCurrent = std::abs(s - currentUiScale) < 0.01f;
 
         menu.addItem(static_cast<int>(i + 1),
-                     juce::String(pct) + "%   (" + juce::String(w) + " x " + juce::String(h) + ")",
+                     juce::String(pct) + "%\t" + juce::String(w) + juce::String::fromUTF8(" × ") + juce::String(h),
                      true,
                      isCurrent);
     }
 
-    auto options = juce::PopupMenu::Options().withTargetComponent(&zoomButton);
-    menu.showMenuAsync(options, [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this)](int choice)
+    menu.showMenuAsync(makeHudMenuOptions(zoomButton, 178, true),
+                       [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this)](int choice)
     {
         if (safeThis == nullptr || choice <= 0)
             return;
@@ -413,20 +498,25 @@ void RedemptionVerbEditor::openSyncMenu()
     if (const auto* raw = processorRef.getAPVTS().getRawParameterValue(redemption::presets::kPreDelaySyncParamId))
         curIdx = juce::jlimit(0, syncNames.size() - 1, static_cast<int>(std::lround(raw->load(std::memory_order_relaxed))));
 
+    menu.addSectionHeader(juce::String::fromUTF8("节拍同步 // ") + juce::String(static_cast<int>(std::lround(bpm))) + " BPM");
+
     for (int i = 0; i < syncNames.size(); ++i)
     {
         juce::String label = syncNames[i];
-        if (i > 0)
+        if (i == 0)
+        {
+            label += "\tms";
+        }
+        else
         {
             const double ms = redemption::dsp::DualTapPreDelay::computeTargetMs(0.0f, i, bpm);
-            label += "   (" + juce::String(static_cast<int>(std::lround(ms))) + " ms @ "
-                   + juce::String(static_cast<int>(std::lround(bpm))) + " BPM)";
+            label += "\t" + juce::String(static_cast<int>(std::lround(ms))) + " ms";
         }
         menu.addItem(i + 1, label, true, i == curIdx);
     }
 
-    auto options = juce::PopupMenu::Options().withTargetComponent(&syncPillButton);
-    menu.showMenuAsync(options, [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this)](int choice)
+    menu.showMenuAsync(makeHudMenuOptions(syncPillButton, 168, false),
+                       [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this)](int choice)
     {
         if (safeThis == nullptr || choice <= 0)
             return;
@@ -451,7 +541,7 @@ void RedemptionVerbEditor::openPresetMenu()
     // Item IDs [1..N] come from Use-Case SubMenus; [1001..1000+N] come from Space-Mode SubMenus.
     constexpr int kModeBrowseOffset = 1000;
 
-    menu.addSectionHeader(juce::String::fromUTF8("按用途场景浏览（每条附带空间类型与时长）"));
+    menu.addSectionHeader(juce::String::fromUTF8("按用途浏览 // PRESETS"));
 
     const auto categoryOrder = PresetManager::getUseCaseCategoryOrder();
     for (const auto& cat : categoryOrder)
@@ -465,7 +555,7 @@ void RedemptionVerbEditor::openPresetMenu()
             if (allPresets[i].isFactory && allPresets[i].category == cat)
             {
                 sub.addItem(static_cast<int>(i + 1),
-                            formatPresetMenuLabel(allPresets[i]),
+                            formatPresetMenuTwoColumn(allPresets[i]),
                             true,
                             allPresets[i].name == curName);
                 ++countInCat;
@@ -473,7 +563,7 @@ void RedemptionVerbEditor::openPresetMenu()
         }
 
         if (countInCat > 0)
-            menu.addSubMenu(cat + "  (" + juce::String(countInCat) + ")", sub);
+            menu.addSubMenu(cat + "\t" + juce::String(countInCat), sub);
     }
 
     // User presets submenu
@@ -486,14 +576,14 @@ void RedemptionVerbEditor::openPresetMenu()
             if (! allPresets[i].isFactory)
             {
                 userSub.addItem(static_cast<int>(i + 1),
-                                formatPresetMenuLabel(allPresets[i]),
+                                formatPresetMenuTwoColumn(allPresets[i]),
                                 true,
                                 allPresets[i].name == curName);
                 ++userCount;
             }
         }
         if (userCount > 0)
-            menu.addSubMenu(juce::String::fromUTF8("用户预设  (") + juce::String(userCount) + ")", userSub);
+            menu.addSubMenu(juce::String::fromUTF8("用户预设\t") + juce::String(userCount), userSub);
     }
 
     // Secondary dimension: Browse the exact same preset library by Reverb Space Mode (Plate / Room / Hall...)
@@ -512,8 +602,10 @@ void RedemptionVerbEditor::openPresetMenu()
             {
                 if (allPresets[i].getModeIndex() == m)
                 {
-                    const juce::String label = allPresets[i].name + "   [" + allPresets[i].category + " · "
-                                             + juce::String(allPresets[i].getDecaySec(), 1) + "s]";
+                    const float d = allPresets[i].getDecaySec();
+                    const juce::String label = allPresets[i].name + "\t" + allPresets[i].category
+                                             + juce::String::fromUTF8(" · ")
+                                             + juce::String(d, d >= 10.0f ? 0 : 1) + "s";
                     modeSub.addItem(kModeBrowseOffset + static_cast<int>(i + 1),
                                     label,
                                     true,
@@ -523,21 +615,21 @@ void RedemptionVerbEditor::openPresetMenu()
             }
 
             if (modeCount > 0)
-                bySpaceRoot.addSubMenu(getModeBilingualBadge(m) + "  (" + juce::String(modeCount) + ")", modeSub);
+                bySpaceRoot.addSubMenu(getModeBilingualBadge(m) + "\t" + juce::String(modeCount), modeSub);
         }
 
-        menu.addSubMenu(juce::String::fromUTF8("按混响空间浏览（Plate / Hall ...）"), bySpaceRoot);
+        menu.addSubMenu(juce::String::fromUTF8("按混响空间浏览"), bySpaceRoot);
     }
 
     menu.addSeparator();
     constexpr int kSaveId   = 10001;
     constexpr int kDeleteId = 10002;
-    menu.addItem(kSaveId, juce::String::fromUTF8("保存当前参数为用户预设..."));
+    menu.addItem(kSaveId, juce::String::fromUTF8("保存当前预设..."));
     menu.addItem(kDeleteId, juce::String::fromUTF8("删除当前用户预设"),
                  processorRef.getCurrentPresetFile().existsAsFile());
 
-    auto options = juce::PopupMenu::Options().withTargetComponent(&presetButton);
-    menu.showMenuAsync(options, [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this), allPresets](int choice)
+    menu.showMenuAsync(makeHudMenuOptions(presetButton, 204, true),
+                       [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this), allPresets](int choice)
     {
         if (safeThis == nullptr || choice <= 0)
             return;
@@ -635,7 +727,7 @@ void RedemptionVerbEditor::updatePreDelayDisplay()
     if (const auto* raw = processorRef.getAPVTS().getRawParameterValue(redemption::presets::kPreDelaySyncParamId))
         syncIdx = juce::jlimit(0, syncNames.size() - 1, static_cast<int>(std::lround(raw->load(std::memory_order_relaxed))));
 
-    syncPillButton.setButtonText(juce::String::fromUTF8("同步: ") + syncNames[syncIdx] + juce::String::fromUTF8(" ▾"));
+    syncPillButton.setButtonText(juce::String::fromUTF8("同步: ") + syncNames[syncIdx]);
     syncPillButton.setToggleState(syncIdx != 0, juce::dontSendNotification);
 
     if (preDelayKnob != nullptr)
@@ -658,7 +750,7 @@ void RedemptionVerbEditor::applyUiScale(float newScale, bool persistToDisk)
     cyberLnf.setUiScaleForMenus(currentUiScale);
 
     const int pct = static_cast<int>(std::lround(currentUiScale * 100.0f));
-    zoomButton.setButtonText(juce::String::fromUTF8("缩放 ") + juce::String(pct) + juce::String::fromUTF8("% ▾"));
+    zoomButton.setButtonText(juce::String::fromUTF8("缩放 ") + juce::String(pct) + "%");
 
     const int targetW = static_cast<int>(std::lround(static_cast<float>(redemption::ui::kBaseWidth)  * currentUiScale));
     const int targetH = static_cast<int>(std::lround(static_cast<float>(redemption::ui::kBaseHeight) * currentUiScale));
@@ -752,6 +844,9 @@ void RedemptionVerbEditor::timerCallback()
         ? (displayDuckGrDb * 0.35f + liveGr * 0.65f)
         : (displayDuckGrDb * 0.78f + liveGr * 0.22f);
 
+    const float liveCorr = juce::jlimit(-1.0f, 1.0f, processorRef.getStereoCorrelation());
+    displayCorrelation = displayCorrelation * 0.72f + liveCorr * 0.28f;
+
     syncUiFromProcessorState();
 
     animPhase += 0.08f;
@@ -797,21 +892,21 @@ void RedemptionVerbEditor::layoutCanvas()
     deckBounds = body;
 
     // --- Top HUD Control Placement (960 px logical width, 14 px symmetric outer margins) ---
-    modeCombo.setBounds(192, 13, 88, 28);
+    modeButton.setBounds(188, 13, 118, 28);
 
-    int cx = 288;
+    int cx = 312;
     for (auto& btn : colorButtons)
     {
-        btn.setBounds(cx, 13, 46, 28);
-        cx += 49;
+        btn.setBounds(cx, 13, 45, 28);
+        cx += 48;
     }
 
-    presetButton.setBounds(440, 13, 208, 28);
-    slotAButton.setBounds(656, 13, 28, 28);
-    slotBButton.setBounds(686, 13, 28, 28);
-    abCopyButton.setBounds(718, 13, 46, 28);
-    mixLockButton.setBounds(770, 13, 64, 28);
-    zoomButton.setBounds(842, 13, 104, 28);
+    presetButton.setBounds(460, 13, 186, 28);
+    slotAButton.setBounds(654, 13, 28, 28);
+    slotBButton.setBounds(684, 13, 28, 28);
+    abCopyButton.setBounds(716, 13, 46, 28);
+    mixLockButton.setBounds(768, 13, 64, 28);
+    zoomButton.setBounds(840, 13, 106, 28);
 
     // --- Bottom 2-Row Real Interactive Control Deck ---
     auto deckInner = deckBounds.reduced(12, 6);
@@ -1274,16 +1369,35 @@ void RedemptionVerbEditor::drawSlimMeterStrip(juce::Graphics& g, juce::Rectangle
     g.drawText(displayDuckGrDb > 0.1f ? ("-" + juce::String(displayDuckGrDb, 1) + "dB") : "0.0dB",
                grReadout, juce::Justification::centred, false);
 
-    // 3. Stereo Phase Correlation placeholder (activates in v0.2)
-    g.setColour(colours::textMuted);
-    g.setFont(makeChineseFont(9.0f, false));
-    g.drawText(juce::String::fromUTF8("相位 v0.2"), phaseBox.removeFromTop(12), juce::Justification::centred, false);
+    // 3. Live Stereo Phase Correlation meter (-1.0 .. +1.0, active in v0.2)
+    const float corr = juce::jlimit(-1.0f, 1.0f, displayCorrelation);
+    const juce::Colour corrCol = (corr < 0.0f)
+        ? colours::cyberCrimson
+        : (corr >= 0.20f ? colours::signalGreen : colours::neonCyan);
+
+    const juce::String corrText = (corr >= 0.0f ? "+" : "") + juce::String(corr, 2);
+    g.setColour(corrCol);
+    g.setFont(makeChineseFont(9.0f, true));
+    g.drawText(juce::String::fromUTF8("相位 ") + corrText, phaseBox.removeFromTop(12), juce::Justification::centred, false);
 
     auto phBar = phaseBox.reduced(2, 2).toFloat();
     g.setColour(colours::bgCavity);
     g.fillRect(phBar);
-    g.setColour(colours::neonCyan.withAlpha(0.35f));
-    g.fillRect(phBar.getCentreX(), phBar.getY() + 1.0f, phBar.getWidth() * 0.42f, phBar.getHeight() - 2.0f);
+    const float midX = phBar.getCentreX();
+    const float halfW = (phBar.getWidth() - 2.0f) * 0.5f;
+    if (corr >= 0.0f)
+    {
+        g.setColour(corrCol.withAlpha(0.88f));
+        g.fillRect(midX, phBar.getY() + 1.0f, juce::jmax(1.5f, halfW * corr), phBar.getHeight() - 2.0f);
+    }
+    else
+    {
+        const float wNeg = juce::jmax(1.5f, halfW * (-corr));
+        g.setColour(colours::cyberCrimson.withAlpha(0.92f));
+        g.fillRect(midX - wNeg, phBar.getY() + 1.0f, wNeg, phBar.getHeight() - 2.0f);
+    }
+    g.setColour(colours::textMuted.withAlpha(0.8f));
+    g.drawVerticalLine(static_cast<int>(std::lround(midX)), phBar.getY(), phBar.getBottom());
     g.setColour(colours::borderBright);
     g.drawRect(phBar, 0.9f);
 
@@ -1346,9 +1460,18 @@ void RedemptionVerbEditor::drawTooltipFooter(juce::Graphics& g, juce::Rectangle<
     g.setFont(makeChineseFont(10.0f, true));
     g.drawText(rtInfo, rtArea, juce::Justification::centredRight, false);
 
+    const std::array<const char*, 6> modeIdleTips {{
+        "板式 Plate（v0.2）：经典 Jon Dattorro 8 字形板式混响 · 6 空间热切自动响度与 RT60 对齐 · Shift 精调 / 双击复位。",
+        "房间 Room（v0.2）：8 通道 Hadamard FDN 短距录音棚房间 · 6 空间 20 ms 零爆音热切 · 悬停旋钮查看教学。",
+        "混响室 Chamber（v0.2）：Abbey Road 风格丝滑混响室 · 温暖致密中频，主唱与吉他极佳伴侣。",
+        "大厅 Hall（v0.2）：Lexicon 风格宽阔音乐厅 · 副歌人声与流行编曲万能大空间 · 右侧相位条实时监看单声道兼容。",
+        "教堂 Cathedral（v0.2）：宏大石质穹顶长残响 · 柔和石墙高频吸收，弦乐/钢琴/电影氛围首选。",
+        "深空 Space（v0.2）：四级 Hadamard 超密星际云层 · 配合一键冻结与 135% 立体声宽度打造无垠氛围 Pad。"
+    }};
+    const int activeM = juce::jlimit(0, 5, processorRef.getActiveResolvedModeIndex());
     const juce::String defaultDesc = processorRef.getCurrentPresetDescription().isNotEmpty()
         ? processorRef.getCurrentPresetDescription()
-        : juce::String::fromUTF8("板式 Plate（v0.1）：经典 Jon Dattorro 8 字形板式混响 · 悬停旋钮查看教学 · Shift 精调 / 双击复位。");
+        : juce::String::fromUTF8(modeIdleTips[static_cast<size_t>(activeM)]);
 
     const juce::String textToShow = activeHoverHint.isNotEmpty() ? activeHoverHint : defaultDesc;
 

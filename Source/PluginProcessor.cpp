@@ -24,14 +24,24 @@ RedemptionVerbProcessor::RedemptionVerbProcessor()
     duckingParam      = apvts.getRawParameterValue(kDuckingParamId);
     colorModeParam    = apvts.getRawParameterValue(kColorModeParamId);
     freezeParam       = apvts.getRawParameterValue(kFreezeParamId);
+    widthParam        = apvts.getRawParameterValue(kWidthParamId);
 
     jassert(modeParam && mixParam && preDelayMsParam && preDelaySyncParam
          && decaySecParam && sizeParam && dampingParam && modDepthParam
-         && lowCutHzParam && highCutHzParam && duckingParam && colorModeParam && freezeParam);
+         && lowCutHzParam && highCutHzParam && duckingParam && colorModeParam
+         && freezeParam && widthParam);
 
-    // Register Plate engine as slot 0 (and safe fallback target for slots 1..7 in v0.1)
-    for (int i = 0; i < redemption::dsp::kTotalModeSlots; ++i)
-        engineSwitcher.registerEngineForMode(i, &plateEngine);
+    // Wire Plate engine + Dual FDN Instance Slots (Slot A / Slot B) for zero-click crossfades
+    engineSwitcher.setEngines(&plateEngine, &fdnSlotA, &fdnSlotB);
+
+    // Unified 6-mode loudness calibration offsets (empirically calibrated against -18 dBFS pink noise,
+    // anchored to Plate = 0.0 dB so v0.1 presets preserve exact loudness; spread < 0.2 dB across all 6 spaces)
+    engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Plate),      0.00f);
+    engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Room),      -0.89f);
+    engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Chamber),   +0.93f);
+    engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Hall),      +2.86f);
+    engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Cathedral), +4.28f);
+    engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Space),     +5.01f);
 
     // Initialize both A/B slots to default parameter values
     const auto initialParams = captureCurrentParams();
@@ -159,7 +169,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout RedemptionVerbProcessor::cre
         juce::String::fromUTF8("一键冻结"),
         false));
 
-    // v0.2 (`width`) and v0.3 (`bass_mult`, `shimmer_amount`, `shimmer_pitch`) will be strictly appended here.
+    // #14 width (v0.2: M/S stereo width 0% ~ 150%, default 100%)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kWidthParamId, 1 },
+        juce::String::fromUTF8("立体声宽度"),
+        juce::NormalisableRange<float>(0.0f, 150.0f, 0.1f),
+        100.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // v0.3 (`bass_mult`, `shimmer_amount`, `shimmer_pitch`) will be strictly appended here.
     return layout;
 }
 
@@ -186,6 +204,7 @@ void RedemptionVerbProcessor::prepareToPlay(double sampleRate, int samplesPerBlo
     inputFilter.prepare(sr);
     engineSwitcher.prepare(sr, redemption::dsp::kSubBlockSize);
     colorProcessor.prepare(sr);
+    stereoWidthAndPhase.prepare(sr);
     smartDucker.prepare(sr);
     spectrumFifo.reset();
 
@@ -201,6 +220,7 @@ void RedemptionVerbProcessor::prepareToPlay(double sampleRate, int samplesPerBlo
     outputPeakL.store(0.0f, std::memory_order_relaxed);
     outputPeakR.store(0.0f, std::memory_order_relaxed);
     duckingGrDb.store(0.0f, std::memory_order_relaxed);
+    stereoCorrelation.store(1.0f, std::memory_order_relaxed);
 }
 
 void RedemptionVerbProcessor::releaseResources()
@@ -209,6 +229,7 @@ void RedemptionVerbProcessor::releaseResources()
     inputFilter.reset();
     engineSwitcher.reset();
     colorProcessor.reset();
+    stereoWidthAndPhase.reset();
     smartDucker.reset();
     spectrumFifo.reset();
 }
@@ -251,6 +272,7 @@ void RedemptionVerbProcessor::processSubBlock(float* chL, float* chR, int numSam
     const float highCutHz     = highCutHzParam->load(std::memory_order_relaxed);
     const float duckNorm      = std::clamp(duckingParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
     const int   colorIdx      = static_cast<int>(std::lround(colorModeParam->load(std::memory_order_relaxed)));
+    const float widthPct      = widthParam->load(std::memory_order_relaxed);
 
     redemption::dsp::EngineParams engParams;
     engParams.decaySec     = decaySecParam->load(std::memory_order_relaxed);
@@ -276,7 +298,7 @@ void RedemptionVerbProcessor::processSubBlock(float* chL, float* chR, int numSam
     inputFilter.setTargets(lowCutHz, highCutHz);
     inputFilter.processSubBlock(preScratchL.data(), preScratchR.data(), numSamples);
 
-    // 5. Multi-Engine Switcher -> v0.1 Dattorro Plate Engine
+    // 5. Multi-Engine Switcher -> Plate / Dual-Slot 8ch Hadamard FDN (with 20 ms crossfade + loudness match)
     engineSwitcher.processSubBlock(safeModeIdx,
                                    preScratchL.data(), preScratchR.data(),
                                    wetScratchL.data(), wetScratchR.data(),
@@ -286,7 +308,11 @@ void RedemptionVerbProcessor::processSubBlock(float* chL, float* chR, int numSam
     colorProcessor.setTargetMode(colorIdx);
     colorProcessor.processSubBlock(wetScratchL.data(), wetScratchR.data(), numSamples);
 
-    // 7. SmartDucker (single-stage dB-domain 8ms/80ms smooth, up to -18 dB)
+    // 7. M/S Stereo Width (0%..150%) + Live Stereo Phase Correlation (computed only when GUI visible)
+    stereoWidthAndPhase.processSubBlock(wetScratchL.data(), wetScratchR.data(), numSamples,
+                                        widthPct, captureUiTelemetry);
+
+    // 8. SmartDucker (single-stage dB-domain 8ms/80ms smooth, up to -18 dB)
     smartDucker.processSubBlock(dryScratchL.data(), dryScratchR.data(),
                                 wetScratchL.data(), wetScratchR.data(),
                                 numSamples, duckNorm);
@@ -431,6 +457,7 @@ void RedemptionVerbProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         outputPeakL.store(blockOutPeakL, std::memory_order_relaxed);
         outputPeakR.store(blockOutPeakR, std::memory_order_relaxed);
         duckingGrDb.store(smartDucker.getCurrentGrDb(), std::memory_order_relaxed);
+        stereoCorrelation.store(stereoWidthAndPhase.getCorrelation(), std::memory_order_relaxed);
         telemetryUpdates.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -441,7 +468,7 @@ void RedemptionVerbProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
 RedemptionVerbProcessor::ParamMap RedemptionVerbProcessor::captureCurrentParams() const
 {
     ParamMap result;
-    for (const char* id : redemption::presets::kV01ParamIds)
+    for (const char* id : redemption::presets::kV02ParamIds)
     {
         if (const auto* raw = apvts.getRawParameterValue(id))
             result[id] = raw->load(std::memory_order_relaxed);
@@ -451,19 +478,24 @@ RedemptionVerbProcessor::ParamMap RedemptionVerbProcessor::captureCurrentParams(
 
 void RedemptionVerbProcessor::restoreParams(const ParamMap& map, bool respectMixLock)
 {
-    for (const char* id : redemption::presets::kV01ParamIds)
+    for (const char* id : redemption::presets::kV02ParamIds)
     {
         if (respectMixLock && mixLock && std::string(id) == redemption::presets::kMixParamId)
             continue;
 
-        const auto it = map.find(id);
-        if (it == map.end())
-            continue;
-
         if (auto* param = apvts.getParameter(id))
         {
-            const float norm = param->convertTo0to1(it->second);
-            param->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, norm));
+            const auto it = map.find(id);
+            if (it != map.end())
+            {
+                const float norm = param->convertTo0to1(it->second);
+                param->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, norm));
+            }
+            else
+            {
+                // Backward compatibility (RV-PARAM-02): missing newer params restore cleanly to default
+                param->setValueNotifyingHost(param->getDefaultValue());
+            }
         }
     }
 }

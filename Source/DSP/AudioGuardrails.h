@@ -25,8 +25,8 @@ enum class ReverbMode : int
     Nonlin    = 7
 };
 
-// In Phase 0 only slot 0 (Plate) is active; higher indices safely fall back to 0.
-inline constexpr int kMaxEnabledModeIndex = 0;
+// In v0.2 slots 0..5 (Plate + 5 FDN spaces) are active; v0.3 slots 6..7 safely fall back to 0.
+inline constexpr int kMaxEnabledModeIndex = 5;
 
 [[nodiscard]] inline int resolveSafeModeIndex(int rawIndex, int maxEnabledIndex = kMaxEnabledModeIndex) noexcept
 {

@@ -22,6 +22,24 @@ inline constexpr const char* kHighCutHzParamId    = "high_cut_hz";
 inline constexpr const char* kDuckingParamId      = "ducking";
 inline constexpr const char* kColorModeParamId    = "color_mode";
 inline constexpr const char* kFreezeParamId       = "freeze";
+inline constexpr const char* kWidthParamId        = "width";
+
+inline constexpr std::array<const char*, 14> kV02ParamIds {{
+    kModeParamId,
+    kMixParamId,
+    kPreDelayMsParamId,
+    kPreDelaySyncParamId,
+    kDecaySecParamId,
+    kSizeParamId,
+    kDampingParamId,
+    kModDepthParamId,
+    kLowCutHzParamId,
+    kHighCutHzParamId,
+    kDuckingParamId,
+    kColorModeParamId,
+    kFreezeParamId,
+    kWidthParamId
+}};
 
 inline constexpr std::array<const char*, 13> kV01ParamIds {{
     kModeParamId,

@@ -22,18 +22,259 @@ public:
         setColour(juce::ComboBox::outlineColourId, colours::borderBright);
         setColour(juce::ComboBox::textColourId, colours::textPrimary);
         setColour(juce::ComboBox::arrowColourId, colours::cyberYellow);
-        setColour(juce::PopupMenu::backgroundColourId, colours::bgPanel);
+        setColour(juce::PopupMenu::backgroundColourId, juce::Colours::transparentBlack);
         setColour(juce::PopupMenu::textColourId, colours::textPrimary);
-        setColour(juce::PopupMenu::highlightedBackgroundColourId, colours::cyberYellow);
-        setColour(juce::PopupMenu::highlightedTextColourId, colours::textOnYellow);
+        setColour(juce::PopupMenu::highlightedBackgroundColourId, colours::bgControlHi);
+        setColour(juce::PopupMenu::highlightedTextColourId, colours::textPrimary);
         setColour(juce::PopupMenu::headerTextColourId, colours::neonCyan);
     }
 
     void setUiScaleForMenus(float scale) noexcept { menuScale = juce::jlimit(0.85f, 2.0f, scale); }
 
+    // Menus live inside contentCanvas (which applies AffineTransform scale), so keep logical 1:1 font sizes.
     juce::Font getPopupMenuFont() override
     {
-        return makeChineseFont(13.0f * menuScale, false);
+        return makeChineseFont(12.5f, false);
+    }
+
+    int getMenuWindowFlags() override
+    {
+        return 0; // Suppress generic Win32 rectangular drop-shadow frame; we paint our own HUD shadow & chamfer.
+    }
+
+    int getPopupMenuBorderSize() override
+    {
+        return 6;
+    }
+
+    int getPopupMenuBorderSizeWithOptions(const juce::PopupMenu::Options&) override
+    {
+        return 6;
+    }
+
+    void drawPopupMenuBackground(juce::Graphics& g, int width, int height) override
+    {
+        auto full = juce::Rectangle<float>(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
+        auto card = full.reduced(2.0f, 2.0f);
+        auto cardPath = makeChamferedRect(card, 9.0f, 9.0f);
+
+        // 1. Soft multi-pass floating HUD drop shadow
+        for (int pass = 2; pass >= 1; --pass)
+        {
+            const float expand = static_cast<float>(pass) * 1.1f;
+            auto shPath = makeChamferedRect(card.expanded(expand, expand).translated(0.0f, 1.5f), 9.5f, 9.5f);
+            g.setColour(juce::Colours::black.withAlpha(pass == 2 ? 0.34f : 0.48f));
+            g.fillPath(shPath);
+        }
+
+        // 2. Deep obsidian translucent HUD body with subtle top-to-bottom depth gradient
+        juce::ColourGradient bgGrad(juce::Colour(0xF6131A28), 0.0f, card.getY(),
+                                    juce::Colour(0xFA090D16), 0.0f, card.getBottom(), false);
+        g.setGradientFill(bgGrad);
+        g.fillPath(cardPath);
+
+        // 3. Crisp outer frame + signature Cyberpunk top yellow rail & bottom-right cyan micro-bracket
+        g.setColour(colours::borderBright.brighter(0.18f));
+        g.strokePath(cardPath, juce::PathStrokeType(1.1f));
+
+        // Top cyber-yellow accent bar
+        g.setColour(colours::cyberYellow);
+        g.fillRect(card.getX() + 10.0f, card.getY(), juce::jmin(48.0f, card.getWidth() * 0.32f), 2.0f);
+
+        // Subtle cyan inner corner tick at bottom-right
+        g.setColour(colours::neonCyan.withAlpha(0.75f));
+        g.fillRect(card.getRight() - 18.0f, card.getBottom() - 2.0f, 10.0f, 1.5f);
+    }
+
+    void drawPopupMenuBackgroundWithOptions(juce::Graphics& g, int width, int height,
+                                            const juce::PopupMenu::Options&) override
+    {
+        drawPopupMenuBackground(g, width, height);
+    }
+
+    void getIdealPopupMenuItemSize(const juce::String& text, bool isSeparator,
+                                   int /*standardMenuItemHeight*/,
+                                   int& idealWidth, int& idealHeight) override
+    {
+        if (isSeparator)
+        {
+            idealWidth  = 80;
+            idealHeight = 9;
+            return;
+        }
+
+        const auto mainFont = makeChineseFont(12.5f, false);
+        const auto metaFont = makeChineseFont(11.0f, false);
+
+        const int tabIdx = text.indexOfChar('\t');
+        if (tabIdx >= 0)
+        {
+            const juce::String leftStr  = text.substring(0, tabIdx);
+            const juce::String rightStr = text.substring(tabIdx + 1);
+            const int leftW  = juce::GlyphArrangement::getStringWidthInt(mainFont, leftStr);
+            const int rightW = juce::GlyphArrangement::getStringWidthInt(metaFont, rightStr);
+            idealWidth = 24 + leftW + 24 + rightW + 28;
+        }
+        else
+        {
+            idealWidth = 24 + juce::GlyphArrangement::getStringWidthInt(mainFont, text) + 34;
+        }
+
+        idealHeight = 30;
+    }
+
+    void getIdealPopupMenuItemSizeWithOptions(const juce::String& text, bool isSeparator,
+                                              int standardMenuItemHeight,
+                                              int& idealWidth, int& idealHeight,
+                                              const juce::PopupMenu::Options&) override
+    {
+        getIdealPopupMenuItemSize(text, isSeparator, standardMenuItemHeight, idealWidth, idealHeight);
+    }
+
+    void getIdealPopupMenuSectionHeaderSizeWithOptions(const juce::String& text,
+                                                       int /*standardMenuItemHeight*/,
+                                                       int& idealWidth, int& idealHeight,
+                                                       const juce::PopupMenu::Options&) override
+    {
+        const auto hdrFont = makeChineseFont(10.5f, true);
+        idealWidth  = 24 + juce::GlyphArrangement::getStringWidthInt(hdrFont, text) + 20;
+        idealHeight = 24;
+    }
+
+    void drawPopupMenuSectionHeader(juce::Graphics& g, const juce::Rectangle<int>& area,
+                                    const juce::String& sectionName) override
+    {
+        auto r = area.reduced(10, 2);
+        g.setColour(colours::neonCyan.withAlpha(0.88f));
+        g.setFont(makeChineseFont(10.5f, true));
+        g.drawText(sectionName, r.withTrimmedBottom(3), juce::Justification::centredLeft, true);
+
+        // Thin fading cyan divider under section header
+        juce::ColourGradient rule(colours::neonCyan.withAlpha(0.45f), static_cast<float>(r.getX()), 0.0f,
+                                  colours::neonCyan.withAlpha(0.02f), static_cast<float>(r.getRight()), 0.0f, false);
+        g.setGradientFill(rule);
+        g.fillRect(static_cast<float>(r.getX()), static_cast<float>(r.getBottom() - 1),
+                   static_cast<float>(r.getWidth()), 1.0f);
+    }
+
+    void drawPopupMenuSectionHeaderWithOptions(juce::Graphics& g, const juce::Rectangle<int>& area,
+                                               const juce::String& sectionName,
+                                               const juce::PopupMenu::Options&) override
+    {
+        drawPopupMenuSectionHeader(g, area, sectionName);
+    }
+
+    void drawPopupMenuItem(juce::Graphics& g, const juce::Rectangle<int>& area,
+                           bool isSeparator, bool isActive, bool isHighlighted,
+                           bool isTicked, bool hasSubMenu,
+                           const juce::String& text, const juce::String& /*shortcutKeyText*/,
+                           const juce::Drawable* /*icon*/, const juce::Colour* textColourToUse) override
+    {
+        if (isSeparator)
+        {
+            auto sep = area.reduced(10, 0).toFloat();
+            const float y = std::floor(sep.getCentreY()) + 0.5f;
+            g.setColour(colours::borderSubtle.brighter(0.18f));
+            g.drawHorizontalLine(static_cast<int>(y), sep.getX(), sep.getRight());
+            return;
+        }
+
+        auto row = area.reduced(4, 1).toFloat();
+        auto pillPath = makeChamferedRect(row, 4.5f, 4.5f);
+
+        // 1. Sleek HUD hover / active-selected highlight (no garish full-yellow brick!)
+        if (isHighlighted && isActive)
+        {
+            g.setColour(juce::Colour(0xFF1A253A));
+            g.fillPath(pillPath);
+            g.setColour(colours::cyberYellow.withAlpha(0.62f));
+            g.strokePath(pillPath, juce::PathStrokeType(1.0f));
+
+            // Glowing left hover bar
+            g.setColour(colours::cyberYellow);
+            g.fillRect(row.getX() + 1.0f, row.getY() + 4.0f, 3.0f, row.getHeight() - 8.0f);
+        }
+        else if (isTicked && isActive)
+        {
+            g.setColour(colours::cyberYellow.withAlpha(0.10f));
+            g.fillPath(pillPath);
+            g.setColour(colours::cyberYellow.withAlpha(0.32f));
+            g.strokePath(pillPath, juce::PathStrokeType(0.8f));
+
+            // Active glowing yellow pill bar on left
+            g.setColour(colours::cyberYellow);
+            g.fillRect(row.getX() + 2.0f, row.getY() + 5.0f, 3.0f, row.getHeight() - 10.0f);
+        }
+
+        // 2. Active indicator dot (for ticked items inside hover or idle)
+        auto content = area.reduced(12, 0);
+        if (isTicked)
+        {
+            const float dotR = 2.6f;
+            const float dx = static_cast<float>(content.getX()) + 3.0f;
+            const float dy = static_cast<float>(content.getCentreY());
+            g.setColour(colours::cyberYellow.withAlpha(0.32f));
+            g.fillEllipse(dx - dotR - 2.0f, dy - dotR - 2.0f, (dotR + 2.0f) * 2.0f, (dotR + 2.0f) * 2.0f);
+            g.setColour(colours::cyberYellow);
+            g.fillEllipse(dx - dotR, dy - dotR, dotR * 2.0f, dotR * 2.0f);
+        }
+        content.removeFromLeft(12);
+
+        // 3. Clean stroked submenu chevron on the right
+        if (hasSubMenu)
+        {
+            auto arrowBox = content.removeFromRight(14).toFloat();
+            const float ax = arrowBox.getCentreX();
+            const float ay = arrowBox.getCentreY();
+            juce::Path chev;
+            chev.startNewSubPath(ax - 2.5f, ay - 4.0f);
+            chev.lineTo(ax + 2.0f, ay);
+            chev.lineTo(ax - 2.5f, ay + 4.0f);
+            g.setColour(isHighlighted ? colours::cyberYellow : colours::textMuted);
+            g.strokePath(chev, juce::PathStrokeType(1.5f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
+            content.removeFromRight(4);
+        }
+
+        // 4. Two-tone typography: left primary label + optional right-aligned subtle metadata (after `\t`)
+        const int tabIdx = text.indexOfChar('\t');
+        const juce::String leftStr  = (tabIdx >= 0) ? text.substring(0, tabIdx) : text;
+        const juce::String rightStr = (tabIdx >= 0) ? text.substring(tabIdx + 1) : juce::String();
+
+        const auto mainCol = ! isActive
+            ? colours::textMuted.withAlpha(0.45f)
+            : (isTicked ? colours::cyberYellow
+                        : (isHighlighted ? colours::textPrimary
+                                         : (textColourToUse != nullptr ? *textColourToUse : colours::textPrimary)));
+
+        const auto metaCol = ! isActive
+            ? colours::textMuted.withAlpha(0.35f)
+            : (isHighlighted ? colours::neonCyan
+                             : (isTicked ? colours::cyberYellow.withAlpha(0.75f) : colours::textSecondary));
+
+        if (rightStr.isNotEmpty())
+        {
+            const auto metaFont = makeChineseFont(11.0f, false);
+            const int metaW = juce::GlyphArrangement::getStringWidthInt(metaFont, rightStr) + 6;
+            auto rightArea = content.removeFromRight(juce::jmin(metaW, content.getWidth() * 2 / 3));
+
+            g.setFont(metaFont);
+            g.setColour(metaCol);
+            g.drawText(rightStr, rightArea, juce::Justification::centredRight, true);
+            content.removeFromRight(10);
+        }
+
+        g.setFont(makeChineseFont(12.5f, isTicked || isHighlighted));
+        g.setColour(mainCol);
+        g.drawText(leftStr, content, juce::Justification::centredLeft, true);
+    }
+
+    void drawPopupMenuItemWithOptions(juce::Graphics& g, const juce::Rectangle<int>& area,
+                                      bool isHighlighted, const juce::PopupMenu::Item& item,
+                                      const juce::PopupMenu::Options&) override
+    {
+        drawPopupMenuItem(g, area, item.isSeparator, item.isEnabled, isHighlighted,
+                          item.isTicked, item.subMenu != nullptr, item.text, item.shortcutKeyDescription,
+                          item.image.get(), item.colour.isTransparent() ? nullptr : &item.colour);
     }
 
     juce::Font getComboBoxFont(juce::ComboBox&) override
@@ -77,13 +318,14 @@ public:
                               bool shouldDrawButtonAsDown) override
     {
         auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
-        const float cut = bounds.getHeight() > 30.0f ? 10.0f : 6.0f;
+        const bool isDropdown = static_cast<bool>(button.getProperties().getWithDefault("hudDropdown", false));
+        const float cut = bounds.getHeight() > 30.0f ? 10.0f : (isDropdown ? 7.0f : 6.0f);
         auto path = makeChamferedRect(bounds, cut, cut);
 
         const bool toggled = button.getToggleState();
         const auto accent = button.findColour(juce::TextButton::buttonOnColourId);
 
-        if (toggled)
+        if (toggled && ! isDropdown)
         {
             // Neon active fill with subtle glow border
             g.setColour(accent.withAlpha(shouldDrawButtonAsDown ? 0.34f : 0.22f));
@@ -100,17 +342,46 @@ public:
             g.setColour(fill);
             g.fillPath(path);
 
-            g.setColour(shouldDrawButtonAsHighlighted ? accent.withAlpha(0.85f) : colours::borderBright);
-            g.strokePath(path, juce::PathStrokeType(shouldDrawButtonAsHighlighted ? 1.3f : 1.0f));
+            const bool hi = shouldDrawButtonAsHighlighted || shouldDrawButtonAsDown || (isDropdown && toggled);
+            g.setColour(hi ? accent.withAlpha(0.90f) : colours::borderBright);
+            g.strokePath(path, juce::PathStrokeType(hi ? 1.35f : 1.0f));
+
+            if (isDropdown)
+            {
+                // Unified HUD dropdown signature: left accent bar + clean right downward chevron
+                g.setColour(accent);
+                g.fillRect(bounds.getX() + 1.0f, bounds.getY() + 4.0f, 2.5f, bounds.getHeight() - 10.5f);
+
+                const float cx = bounds.getRight() - 12.0f;
+                const float cy = bounds.getCentreY();
+                juce::Path arrow;
+                arrow.startNewSubPath(cx - 3.6f, cy - 1.8f);
+                arrow.lineTo(cx, cy + 2.2f);
+                arrow.lineTo(cx + 3.6f, cy - 1.8f);
+                g.setColour(hi ? accent : accent.withAlpha(0.85f));
+                g.strokePath(arrow, juce::PathStrokeType(1.5f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
+            }
         }
     }
 
     void drawButtonText(juce::Graphics& g, juce::TextButton& button,
                         bool shouldDrawButtonAsHighlighted, bool /*shouldDrawButtonAsDown*/) override
     {
+        const bool isDropdown = static_cast<bool>(button.getProperties().getWithDefault("hudDropdown", false));
         const bool toggled = button.getToggleState();
         const bool isLarge = button.getHeight() >= 40;
         const auto accent = button.findColour(juce::TextButton::buttonOnColourId);
+
+        if (isDropdown)
+        {
+            const bool isCompact = button.getHeight() <= 20;
+            g.setFont(makeChineseFont(isCompact ? 10.5f : 12.0f, ! isCompact));
+            g.setColour(shouldDrawButtonAsHighlighted ? colours::textPrimary
+                                                      : button.findColour(juce::TextButton::textColourOffId));
+            auto textArea = button.getLocalBounds().withTrimmedLeft(10).withTrimmedRight(22);
+            g.drawFittedText(button.getButtonText(), textArea, juce::Justification::centredLeft, 1);
+            return;
+        }
 
         g.setFont(makeChineseFont(isLarge ? 13.5f : 11.5f, true));
         g.setColour(toggled ? accent : (shouldDrawButtonAsHighlighted ? colours::textPrimary

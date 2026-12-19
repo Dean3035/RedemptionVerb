@@ -13,9 +13,11 @@
 #include "DSP/DattorroPlateEngine.h"
 #include "DSP/EngineSwitcher.h"
 #include "DSP/InputFilterSVF.h"
+#include "DSP/ModernFDNEngine.h"
 #include "DSP/PreDelay.h"
 #include "DSP/SmartDucker.h"
 #include "DSP/SpectrumFifo.h"
+#include "DSP/StereoWidthAndPhase.h"
 #include "Presets/PresetManager.h"
 #include "Presets/PresetSchema.h"
 
@@ -96,8 +98,12 @@ public:
     [[nodiscard]] float getOutputPeakL() const noexcept { return outputPeakL.load(std::memory_order_relaxed); }
     [[nodiscard]] float getOutputPeakR() const noexcept { return outputPeakR.load(std::memory_order_relaxed); }
     [[nodiscard]] float getDuckingGrDb() const noexcept { return duckingGrDb.load(std::memory_order_relaxed); }
+    [[nodiscard]] float getStereoCorrelation() const noexcept { return stereoCorrelation.load(std::memory_order_relaxed); }
     [[nodiscard]] double getHostBpm() const noexcept { return lastHostBpm.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t getTelemetryUpdateCount() const noexcept { return telemetryUpdates.load(std::memory_order_relaxed); }
+
+    // Synchronous helper for headless offline tests (runs same APVTS freeze-reset sync as Processor Timer)
+    void pollPendingHostSync() { timerCallback(); }
 
     redemption::dsp::LockFreeSpectrumFifo& getSpectrumFifo() noexcept { return spectrumFifo; }
     const redemption::dsp::LockFreeSpectrumFifo& getSpectrumFifo() const noexcept { return spectrumFifo; }
@@ -140,13 +146,17 @@ private:
     std::atomic<float>* duckingParam      = nullptr;
     std::atomic<float>* colorModeParam    = nullptr;
     std::atomic<float>* freezeParam       = nullptr;
+    std::atomic<float>* widthParam        = nullptr;
 
-    // Shared outer shell + v0.1 Dattorro Plate core
+    // Shared outer shell + multi-engine slots (Plate + Dual FDN A/B)
     redemption::dsp::DualTapPreDelay     preDelay;
     redemption::dsp::InputFilterSVF      inputFilter;
     redemption::dsp::DattorroPlateEngine plateEngine;
+    redemption::dsp::ModernFDNEngine     fdnSlotA;
+    redemption::dsp::ModernFDNEngine     fdnSlotB;
     redemption::dsp::EngineSwitcher      engineSwitcher;
     redemption::dsp::ColorProcessor      colorProcessor;
+    redemption::dsp::StereoWidthAndPhase stereoWidthAndPhase;
     redemption::dsp::SmartDucker         smartDucker;
 
     // Pre-allocated fixed 64-sample scratch buffers (zero heap allocation in processBlock)
@@ -178,8 +188,9 @@ private:
     std::atomic<float> inputPeakR   { 0.0f };
     std::atomic<float> outputPeakL  { 0.0f };
     std::atomic<float> outputPeakR  { 0.0f };
-    std::atomic<float> duckingGrDb  { 0.0f };
-    std::atomic<double> lastHostBpm { 120.0 };
+    std::atomic<float> duckingGrDb       { 0.0f };
+    std::atomic<float> stereoCorrelation { 1.0f };
+    std::atomic<double> lastHostBpm      { 120.0 };
     std::atomic<double> offlineBpmOverride { 0.0 };
     std::atomic<std::uint64_t> telemetryUpdates { 0 };
 
