@@ -1,0 +1,19 @@
+﻿RedemptionVerb（救赎混响）v1.0.0 正式版 · 安装说明
+============================================================
+
+欢迎安装 RedemptionVerb（救赎混响）Windows 64 位原生全中文 VST3 混响插件！
+
+【核心特性】
+• 8 大混响空间引擎：板式 Plate / 房间 Room / 混响室 Chamber / 大厅 Hall /
+  教堂 Cathedral / 深空 Space / 仙气 Shimmer / 门限 Nonlin
+• 64 个有据可查的实战中文出厂预设（8 大轨道用途 × 8 个，含发送轨专用）
+• 独立 12 / 24 / 36 dB/oct 高低切滤波与实时干/湿双频谱（支持水平拖拽）
+• 18 柱赛博分段 LED 尾音动态、智能自动闪避与竖向相位安全监测
+• 85% ~ 200% 高分屏矢量无损缩放、A/B 实时对比、锁干湿与双击键盘输入
+
+【安装前提示】
+1. 若您正在运行 Ableton Live / Cubase / FL Studio / Reaper 等宿主软件，
+   请先关闭宿主或从轨道移除旧版 RedemptionVerb，以免插件文件被占用。
+2. 默认将安装至标准 Windows VST3 目录：
+   C:\Program Files\Common Files\VST3\RedemptionVerb.vst3
+3. 升级或卸载不会删除您的个人自建预设（位于 %APPDATA%\RedemptionAudio\RedemptionVerb\UserPresets）。
