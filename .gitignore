@@ -1,0 +1,10 @@
+build/
+.deps/
+.vs/
+out/
+*.user
+*.suo
+*.pdb
+*.ilk
+__pycache__/
+*.pyc
