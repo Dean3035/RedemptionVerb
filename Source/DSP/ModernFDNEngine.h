@@ -164,10 +164,11 @@ public:
         // Cap size slew so longest FDN delay line moves <= 0.30 samples/sample (zero Doppler screech)
         maxSizeDeltaPerSample = 0.30f / std::max(1.0f, static_cast<float>(kMaxLoopMs * 0.001 * sr));
 
-        // 5 Hz DC blocker & 250 Hz low-shelf crossover for Phase 3 bass_mult hook
-        dcAlpha        = std::exp(-static_cast<float>(kTwoPi * 5.0 / sr));
-        bassShelfAlpha = std::exp(-static_cast<float>(kTwoPi * 250.0 / sr));
-        erLpAlpha      = std::exp(-static_cast<float>(kTwoPi * std::min(7500.0, sr * 0.35) / sr));
+        // 5 Hz DC blocker & 200 Hz low-shelf crossover for v0.3 dual-band bass_mult (clean 125 Hz vs 1 kHz separation)
+        dcAlpha         = std::exp(-static_cast<float>(kTwoPi * 5.0 / sr));
+        bassShelfAlpha  = std::exp(-static_cast<float>(kTwoPi * 200.0 / sr));
+        bassSmoothCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(0.025 * sr));
+        erLpAlpha       = std::exp(-static_cast<float>(kTwoPi * std::min(7500.0, sr * 0.35) / sr));
 
         // 8 prime-spaced coupled-form quadrature LFOs (zero std::sin in sample loop!)
         constexpr std::array<double, kChannels> kLfoRatesHz { 0.43, 0.53, 0.61, 0.71, 0.79, 0.89, 1.01, 1.13 };
@@ -232,6 +233,7 @@ public:
             curSizeScale = targetSize;
             curDampNorm  = targetDamp;
             curModNorm   = targetMod;
+            curBassMult  = targetBassMult;
             freezeMix    = targetFreeze ? 1.0f : 0.0f;
             initialized  = true;
         }
@@ -281,8 +283,10 @@ public:
         const float invN = 1.0f / static_cast<float>(std::max(1, numSamples));
         const float subDecayEnd = curDecaySec + (1.0f - std::pow(1.0f - decaySmoothCoeff, static_cast<float>(numSamples))) * (targetDecaySec - curDecaySec);
         const float subDampEnd  = curDampNorm + (1.0f - std::pow(1.0f - dampSmoothCoeff,  static_cast<float>(numSamples))) * (targetDamp     - curDampNorm);
+        const float subBassEnd  = curBassMult + (1.0f - std::pow(1.0f - bassSmoothCoeff,  static_cast<float>(numSamples))) * (targetBassMult - curBassMult);
         const float subMidDecay = 0.5f * (curDecaySec + subDecayEnd);
         const float subMidDamp  = 0.5f * (curDampNorm + subDampEnd);
+        const float subMidBass  = 0.5f * (curBassMult + subBassEnd);
         const float subSizeRef  = curSizeScale;
 
         const float dampCutoffHz = std::min(srF * 0.44f, 20000.0f * std::pow(1400.0f / 20000.0f, subMidDamp));
@@ -293,7 +297,7 @@ public:
 
         std::array<float, kChannels> subNormalG {};
         std::array<float, kChannels> subBassRatio {};
-        const bool applyBassShelf = (std::abs(targetBassMult - 1.0f) > 1.0e-3f);
+        const bool applyBassShelf = (std::abs(subMidBass - 1.0f) > 1.0e-3f);
         for (int c = 0; c < kChannels; ++c)
         {
             const size_t cu = static_cast<size_t>(c);
@@ -302,8 +306,9 @@ public:
             subNormalG[cu] = std::clamp(rawG * invLpMag1k, 0.01f, 0.9985f);
             if (applyBassShelf)
             {
-                const float bassG = std::exp(-kLn10Times3 * loopSec / std::max(0.05f, subMidDecay * targetBassMult));
-                subBassRatio[cu] = std::clamp(bassG / std::max(0.01f, rawG), 0.25f, 1.15f);
+                // Bound total low-band loop gain strictly < 0.9975 so bass_mult=2.0x @ decay=20s never self-oscillates!
+                const float bassG = std::min(0.9975f, std::exp(-kLn10Times3 * loopSec / std::max(0.05f, subMidDecay * subMidBass)));
+                subBassRatio[cu] = std::clamp(bassG / std::max(0.01f, subNormalG[cu]), 0.15f, 1.35f);
             }
             else
             {
@@ -318,6 +323,7 @@ public:
             curDecaySec += decaySmoothCoeff * (targetDecaySec - curDecaySec);
             curDampNorm += dampSmoothCoeff  * (targetDamp     - curDampNorm);
             curModNorm  += modSmoothCoeff   * (targetMod      - curModNorm);
+            curBassMult += bassSmoothCoeff  * (targetBassMult - curBassMult);
 
             const float prevFreeze = freezeMix;
             freezeMix = targetFreeze
@@ -622,12 +628,14 @@ private:
     float sizeSmoothCoeff  = 0.001f;
     float dampSmoothCoeff  = 0.001f;
     float modSmoothCoeff   = 0.001f;
+    float bassSmoothCoeff  = 0.001f;
     float maxSizeDeltaPerSample = 0.0001f;
 
     float curDecaySec  = 2.20f;
     float curSizeScale = 1.05f;
     float curDampNorm  = 0.45f;
     float curModNorm   = 0.30f;
+    float curBassMult  = 1.00f;
 
     float freezeRampStep = 0.0014f;
     float freezeMix = 0.0f;

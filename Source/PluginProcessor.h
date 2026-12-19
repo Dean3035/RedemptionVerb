@@ -14,7 +14,9 @@
 #include "DSP/EngineSwitcher.h"
 #include "DSP/InputFilterSVF.h"
 #include "DSP/ModernFDNEngine.h"
+#include "DSP/NonlinEngine.h"
 #include "DSP/PreDelay.h"
+#include "DSP/ShimmerEngine.h"
 #include "DSP/SmartDucker.h"
 #include "DSP/SpectrumFifo.h"
 #include "DSP/StereoWidthAndPhase.h"
@@ -144,16 +146,21 @@ private:
     std::atomic<float>* lowCutHzParam     = nullptr;
     std::atomic<float>* highCutHzParam    = nullptr;
     std::atomic<float>* duckingParam      = nullptr;
-    std::atomic<float>* colorModeParam    = nullptr;
-    std::atomic<float>* freezeParam       = nullptr;
-    std::atomic<float>* widthParam        = nullptr;
+    std::atomic<float>* colorModeParam     = nullptr;
+    std::atomic<float>* freezeParam        = nullptr;
+    std::atomic<float>* widthParam         = nullptr;
+    std::atomic<float>* bassMultParam      = nullptr;
+    std::atomic<float>* shimmerAmountParam = nullptr;
+    std::atomic<float>* shimmerPitchParam  = nullptr;
 
-    // Shared outer shell + multi-engine slots (Plate + Dual FDN A/B)
+    // Shared outer shell + multi-engine slots (Plate + Dual FDN A/B + Shimmer + Nonlin)
     redemption::dsp::DualTapPreDelay     preDelay;
     redemption::dsp::InputFilterSVF      inputFilter;
     redemption::dsp::DattorroPlateEngine plateEngine;
     redemption::dsp::ModernFDNEngine     fdnSlotA;
     redemption::dsp::ModernFDNEngine     fdnSlotB;
+    redemption::dsp::ShimmerEngine       shimmerEngine;
+    redemption::dsp::NonlinEngine        nonlinEngine;
     redemption::dsp::EngineSwitcher      engineSwitcher;
     redemption::dsp::ColorProcessor      colorProcessor;
     redemption::dsp::StereoWidthAndPhase stereoWidthAndPhase;

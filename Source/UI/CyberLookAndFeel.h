@@ -537,6 +537,20 @@ public:
         repaint();
     }
 
+    void setTitleText(juce::String newTitle)
+    {
+        if (title != newTitle)
+        {
+            title = std::move(newTitle);
+            repaint();
+        }
+    }
+
+    void setTooltipText(juce::String newTooltip)
+    {
+        tooltip = std::move(newTooltip);
+    }
+
     void setExtraBottomPadding(int px) noexcept
     {
         extraBottomPad = px;
@@ -555,13 +569,16 @@ public:
     {
         auto r = getLocalBounds();
 
+        const bool enabled = slider.isEnabled();
+
         // Top parameter name
         auto topBar = r.removeFromTop(18);
-        g.setColour(slider.isMouseOverOrDragging() ? accent : colours::textPrimary);
+        g.setColour((slider.isMouseOverOrDragging() ? accent : colours::textPrimary)
+                        .withMultipliedAlpha(enabled ? 1.0f : 0.42f));
         g.setFont(makeChineseFont(12.0f, true));
         g.drawText(title, topBar, juce::Justification::centred, true);
 
-        // Optional future-stage micro badge (v0.2 / v0.3) in top-right corner
+        // Optional future-stage micro badge in top-right corner
         if (stageTag.isNotEmpty())
         {
             auto badge = juce::Rectangle<float>(static_cast<float>(getWidth() - 30), 2.0f, 28.0f, 13.0f);
@@ -581,7 +598,8 @@ public:
             ? customValueOverride
             : (formatter ? formatter(slider.getValue()) : juce::String(slider.getValue(), 2));
 
-        g.setColour(slider.isMouseOverOrDragging() ? colours::textPrimary : accent.withAlpha(0.92f));
+        g.setColour((slider.isMouseOverOrDragging() ? colours::textPrimary : accent.withAlpha(0.92f))
+                        .withMultipliedAlpha(enabled ? 1.0f : 0.40f));
         g.setFont(makeChineseFont(11.5f, false));
         g.drawText(valStr, valBox, juce::Justification::centred, true);
     }

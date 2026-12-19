@@ -1008,6 +1008,224 @@ def analyze_v02(out_dir: Path) -> int:
     return finalize_report(out_dir, "v0.2", checks, cpp_summary, spec_png, env_png)
 
 
+# ==============================================================================
+# Stage: v0.3 (Phase 3 Shimmer / Nonlin + bass_mult + 1D Drag EQ)
+# ==============================================================================
+def analyze_v03(out_dir: Path) -> int:
+    checks: list[dict[str, Any]] = []
+
+    def record(name: str, passed: bool, measured: float, threshold: str, detail: str) -> None:
+        checks.append(
+            {
+                "name": name,
+                "passed": bool(passed),
+                "measured": float(measured),
+                "threshold": threshold,
+                "detail": detail,
+            }
+        )
+
+    summary_path = out_dir / "tests_summary.json"
+    if not summary_path.exists():
+        print(f"[FAIL] Missing C++ test summary: {summary_path}", file=sys.stderr)
+        return 1
+
+    cpp_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    cpp_passed = bool(cpp_summary.get("all_passed", False))
+    cpp_avg_us = float(cpp_summary.get("avg_block_us_48k_256", 9999.0))
+    record(
+        "cpp_tests_summary_all_passed",
+        cpp_passed and cpp_avg_us < 240.0,
+        cpp_avg_us,
+        "all_passed == true & avg_block_us < 240.0",
+        f"cpp_all_passed={cpp_passed}, max_engine_block_us={cpp_avg_us:.3f}",
+    )
+
+    # 1. Shimmer +12st 880 Hz (+/-15 Hz) Peak >= 12 dB above adjacent floor in t=1.0..4.0 s
+    sr_sh, sh_oct = read_wav_float(out_dir / "v03_shimmer_440_oct.wav")
+    _, sh_fifth = read_wav_float(out_dir / "v03_shimmer_440_fifth.wav")
+    _, sh_dual = read_wav_float(out_dir / "v03_shimmer_440_dual.wav")
+
+    def compute_window_spectrum(sig_2d: np.ndarray, sr: int, t0: float, t1: float) -> tuple[np.ndarray, np.ndarray]:
+        mono = sig_2d.mean(axis=1)
+        seg = mono[int(round(t0 * sr)) : min(mono.size, int(round(t1 * sr)))]
+        n_fft = 16384
+        hop = n_fft // 4
+        win = np.hanning(n_fft)
+        win_norm = np.sum(win) / 2.0
+        frames = [seg[i : i + n_fft] for i in range(0, max(1, seg.size - n_fft + 1), hop) if i + n_fft <= seg.size]
+        acc = np.zeros(n_fft // 2 + 1, dtype=np.float64)
+        for fr in frames:
+            mag = np.abs(np.fft.rfft(fr * win)) / win_norm
+            acc += mag * mag
+        acc /= max(1, len(frames))
+        return np.fft.rfftfreq(n_fft, d=1.0 / float(sr)), 10.0 * np.log10(np.maximum(acc, 1e-18))
+
+    f_sh, spec_oct = compute_window_spectrum(sh_oct, sr_sh, 1.0, 4.0)
+    _, spec_fifth = compute_window_spectrum(sh_fifth, sr_sh, 1.0, 4.0)
+    _, spec_dual = compute_window_spectrum(sh_dual, sr_sh, 1.0, 4.0)
+
+    mask_880 = (f_sh >= 865.0) & (f_sh <= 895.0)
+    mask_adj_880 = ((f_sh >= 720.0) & (f_sh <= 820.0)) | ((f_sh >= 940.0) & (f_sh <= 1040.0))
+    peak_880_db = float(np.max(spec_oct[mask_880]))
+    floor_880_db = float(np.median(spec_oct[mask_adj_880]))
+    lift_880_db = peak_880_db - floor_880_db
+
+    mask_659 = (f_sh >= 644.0) & (f_sh <= 674.0)
+    mask_adj_659 = ((f_sh >= 540.0) & (f_sh <= 600.0)) | ((f_sh >= 720.0) & (f_sh <= 780.0))
+    lift_659_db = float(np.max(spec_fifth[mask_659])) - float(np.median(spec_fifth[mask_adj_659]))
+
+    dual_corr = compute_stereo_correlation(sh_dual[int(sr_sh * 1.0) : int(sr_sh * 3.5)], sr_sh, skip_sec=0.0)
+
+    record(
+        "v03_shimmer_880hz_octave_peak",
+        lift_880_db >= 12.0 and lift_659_db >= 10.0,
+        lift_880_db,
+        "880 Hz +/-15 Hz lift >= 12.0 dB in t=1..4s (+7st >= 10 dB)",
+        f"+12st_880Hz_lift={lift_880_db:.1f} dB (peak={peak_880_db:.1f}, floor={floor_880_db:.1f}), "
+        f"+7st_659Hz_lift={lift_659_db:.1f} dB, dual_IACC={dual_corr:+.2f}",
+    )
+
+    # 2. Nonlin 0.40s Gate Plateau (0.05..0.35s) & Steep Cutoff (>= 30 dB drop within 80 ms after 0.40s)
+    sr_nl, nl_ir = read_wav_float(out_dir / "v03_nonlin_ir_040.wav")
+    t_nl, env_nl = compute_rms_envelope_db(nl_ir, sr_nl, win_ms=12.0)
+
+    def win_rms_db(sig_2d: np.ndarray, sr: int, t0: float, t1: float) -> float:
+        seg = sig_2d[int(round(t0 * sr)) : min(sig_2d.shape[0], int(round(t1 * sr)))]
+        return 20.0 * math.log10(max(math.sqrt(float(np.mean(seg * seg))), 1e-12))
+
+    plat_db = win_rms_db(nl_ir, sr_nl, 0.05, 0.35)
+    sub_p1 = win_rms_db(nl_ir, sr_nl, 0.05, 0.15)
+    sub_p2 = win_rms_db(nl_ir, sr_nl, 0.15, 0.25)
+    sub_p3 = win_rms_db(nl_ir, sr_nl, 0.25, 0.35)
+    plat_flatness = max(sub_p1, sub_p2, sub_p3) - min(sub_p1, sub_p2, sub_p3)
+    post_cut_db = win_rms_db(nl_ir, sr_nl, 0.48, 0.60)
+    cutoff_drop_db = plat_db - post_cut_db
+
+    record(
+        "v03_nonlin_gate_plateau_and_cutoff",
+        cutoff_drop_db >= 30.0 and plat_flatness <= 6.0 and plat_db > -65.0,
+        cutoff_drop_db,
+        "0.05..0.35s flat plateau (<=6 dB ripple) & >= 30 dB drop by t=0.48s",
+        f"plateau={plat_db:.1f} dB (ripple={plat_flatness:.1f} dB), post_0.48s={post_cut_db:.1f} dB, drop={cutoff_drop_db:.1f} dB",
+    )
+
+    # 3. Bass Mult LF (125 Hz) vs Mid (1 kHz) RT60 Separation on Hall @ 2.0 s (RV-DSP-04)
+    sr_b, ir_b035 = read_wav_float(out_dir / "v03_bass_hall_035.wav")
+    _, ir_b180 = read_wav_float(out_dir / "v03_bass_hall_180.wav")
+
+    rt_125_lo = estimate_rt60_schroeder_t30(ir_b035, sr_b, low_hz=88.0, high_hz=177.0, order=4)
+    rt_125_hi = estimate_rt60_schroeder_t30(ir_b180, sr_b, low_hz=88.0, high_hz=177.0, order=4)
+    rt_1k_lo = estimate_rt60_schroeder_t30(ir_b035, sr_b, low_hz=707.0, high_hz=1414.0, order=4)
+    rt_1k_hi = estimate_rt60_schroeder_t30(ir_b180, sr_b, low_hz=707.0, high_hz=1414.0, order=4)
+
+    lf_ratio = (rt_125_hi["rt60_sec"] / max(rt_125_lo["rt60_sec"], 1e-4)) if (rt_125_lo["valid"] and rt_125_hi["valid"]) else 0.0
+    mid_delta_pct = abs(rt_1k_hi["rt60_sec"] - rt_1k_lo["rt60_sec"]) / 2.0 * 100.0 if (rt_1k_lo["valid"] and rt_1k_hi["valid"]) else 999.0
+    bass_ok = (lf_ratio >= 2.0) and (mid_delta_pct <= 20.0) and (1.60 <= rt_1k_lo["rt60_sec"] <= 2.40) and (1.60 <= rt_1k_hi["rt60_sec"] <= 2.40)
+
+    record(
+        "v03_bass_mult_lf_vs_mid_separation",
+        bass_ok,
+        lf_ratio,
+        "125 Hz RT60 ratio (1.80x / 0.35x) >= 2.0 & 1 kHz change <= 20%",
+        f"125Hz: {rt_125_lo['rt60_sec']:.2f}s -> {rt_125_hi['rt60_sec']:.2f}s (ratio={lf_ratio:.2f}x) | "
+        f"1kHz: {rt_1k_lo['rt60_sec']:.2f}s -> {rt_1k_hi['rt60_sec']:.2f}s (delta={mid_delta_pct:.1f}%)",
+    )
+
+    # 4. Loudness Reference Check for Shimmer & Nonlin (target ~ -25.67 dBFS anchored to Plate)
+    sr_sp, pink_sh = read_wav_float(out_dir / "v03_pink_shimmer.wav")
+    _, pink_nl = read_wav_float(out_dir / "v03_pink_nonlin.wav")
+    rms_sh = compute_steady_rms_db(pink_sh, sr_sp, skip_sec=0.8)
+    rms_nl = compute_steady_rms_db(pink_nl, sr_sp, skip_sec=0.8)
+    sh_corr = compute_stereo_correlation(pink_sh, sr_sp, skip_sec=0.8)
+    nl_corr = compute_stereo_correlation(pink_nl, sr_sp, skip_sec=0.8)
+    record(
+        "v03_shimmer_nonlin_loudness_and_iacc",
+        abs(rms_sh - (-25.67)) <= 2.5 and abs(rms_nl - (-25.67)) <= 2.5 and (-0.05 <= sh_corr <= 0.75) and (-0.05 <= nl_corr <= 0.75),
+        max(abs(rms_sh - (-25.67)), abs(rms_nl - (-25.67))),
+        "within +/-2.5 dB of -25.67 dBFS baseline & IACC in [-0.05, +0.75]",
+        f"Shimmer={rms_sh:.2f} dBFS (IACC={sh_corr:+.2f}), Nonlin={rms_nl:.2f} dBFS (IACC={nl_corr:+.2f})",
+    )
+
+    # --------------------------------------------------------------------------
+    # Plot 1: spectrum_compare.png (Shimmer 440->880/659 Hz Peaks + Bass Mult EDC)
+    # --------------------------------------------------------------------------
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11.2, 8.0), dpi=150)
+    style_cyber_axes(fig, [ax1, ax2])
+
+    vf = (f_sh >= 100.0) & (f_sh <= 8000.0)
+    ax1.semilogx(f_sh[vf], spec_oct[vf], color="#FCEE0A", linewidth=1.6, label=f"仙气 +12st (880 Hz 峰 +{lift_880_db:.1f} dB)")
+    ax1.semilogx(f_sh[vf], spec_fifth[vf], color="#00F0FF", linewidth=1.4, alpha=0.9, label=f"仙气 +7st (659 Hz 峰 +{lift_659_db:.1f} dB)")
+    ax1.semilogx(f_sh[vf], spec_dual[vf], color="#FF003C", linewidth=1.3, alpha=0.85, linestyle="--", label=f"仙气 双声部 ±7c (IACC={dual_corr:+.2f})")
+    ax1.axvline(440.0, color="#93A4BD", linestyle=":", linewidth=1.0, alpha=0.8)
+    ax1.axvline(880.0, color="#FCEE0A", linestyle="--", linewidth=1.0, alpha=0.8)
+    ax1.axvline(659.25, color="#00F0FF", linestyle="--", linewidth=0.9, alpha=0.7)
+    ax1.set_title("RedemptionVerb v0.3 · Shimmer 440 Hz 环路移调频谱（t = 1~4 s 尾音窗）", color="#F0F5FC", fontsize=12, fontweight="bold")
+    ax1.set_xlabel("频率 (Hz)", color="#93A4BD", fontsize=9.5)
+    ax1.set_ylabel("幅值 (dBFS)", color="#93A4BD", fontsize=9.5)
+    ax1.set_xlim(150, 6000)
+    ax1.set_ylim(-100, -10)
+    ax1.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=9)
+
+    for res_b, col, lbl in [
+        (rt_125_lo, "#00F0FF", f"125 Hz · bass_mult=0.35x (T30={rt_125_lo['rt60_sec']:.2f}s)"),
+        (rt_125_hi, "#FF003C", f"125 Hz · bass_mult=1.80x (T30={rt_125_hi['rt60_sec']:.2f}s, {lf_ratio:.2f}x)"),
+        (rt_1k_lo, "#FCEE0A", f"1 kHz · bass_mult=0.35x (T30={rt_1k_lo['rt60_sec']:.2f}s)"),
+        (rt_1k_hi, "#2EF29B", f"1 kHz · bass_mult=1.80x (T30={rt_1k_hi['rt60_sec']:.2f}s)"),
+    ]:
+        step = max(1, res_b["t_sec"].size // 1000)
+        ax2.plot(res_b["t_sec"][::step], res_b["edc_db"][::step], color=col, linewidth=1.5, label=lbl)
+    ax2.axhline(-5.0, color="#93A4BD", linestyle=":", linewidth=0.8)
+    ax2.axhline(-35.0, color="#93A4BD", linestyle=":", linewidth=0.8)
+    ax2.set_title("双段阻尼 bass_mult：125 Hz 低频与 1 kHz 中频衰减分离验证（Hall @ 2.0 s）", color="#F0F5FC", fontsize=11.5, fontweight="bold")
+    ax2.set_xlabel("时间 (s)", color="#93A4BD", fontsize=9.5)
+    ax2.set_ylabel("衰减能量 (dB)", color="#93A4BD", fontsize=9.5)
+    ax2.set_xlim(0.0, 4.5)
+    ax2.set_ylim(-65.0, 3.0)
+    ax2.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5, ncol=2)
+
+    fig.tight_layout(pad=1.6)
+    spec_png = out_dir / "spectrum_compare.png"
+    fig.savefig(spec_png, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+    # --------------------------------------------------------------------------
+    # Plot 2: envelope_rt60_duck.png (Nonlin 0.40s Gate Cutoff + Shimmer 10s Stability)
+    # --------------------------------------------------------------------------
+    fig2, (ax3, ax4) = plt.subplots(2, 1, figsize=(11.2, 7.6), dpi=150)
+    style_cyber_axes(fig2, [ax3, ax4])
+
+    ax3.plot(t_nl, env_nl, color="#00F0FF", linewidth=1.8, label=f"Nonlin 0.40s 门限包络（平台 {plat_db:.1f} dB → 80ms 跌落 -{cutoff_drop_db:.1f} dB）")
+    ax3.axvspan(0.05, 0.35, color="#FCEE0A", alpha=0.10, label="平台测量窗 (0.05~0.35s)")
+    ax3.axvline(0.40, color="#FCEE0A", linestyle="--", linewidth=1.1)
+    ax3.axvline(0.48, color="#FF003C", linestyle="--", linewidth=1.1, label="门限后 80 ms 检验点 (0.48s)")
+    ax3.set_title("Nonlin 门限混响 FIR 平台包络与 15 ms 陡峭截断验证（门限 ≥ 30 dB）", color="#F0F5FC", fontsize=11.5, fontweight="bold")
+    ax3.set_xlabel("时间 (s)", color="#93A4BD", fontsize=9.5)
+    ax3.set_ylabel("RMS (dBFS)", color="#93A4BD", fontsize=9.5)
+    ax3.set_xlim(0.0, 0.85)
+    ax3.set_ylim(-115.0, -10.0)
+    ax3.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5)
+
+    sr_ex, sh_ext = read_wav_float(out_dir / "v03_shimmer_extreme_10s.wav")
+    t_ex, env_ex = compute_rms_envelope_db(sh_ext, sr_ex, win_ms=40.0)
+    peak_ex = float(np.max(np.abs(sh_ext)))
+    ax4.plot(t_ex, env_ex, color="#FCEE0A", linewidth=1.5, label=f"Shimmer 100% / 20s 极限 10s 稳态包络（峰值 {peak_ex:.2f} ≤ 2.0）")
+    ax4.axhline(0.0, color="#FF003C", linestyle=":", linewidth=0.9, label="0 dBFS 参考线")
+    ax4.set_title("Shimmer 极限反馈防啸叫与防发散 10 秒压力验证（9 kHz 环路保护 + 能量限幅）", color="#F0F5FC", fontsize=11.5, fontweight="bold")
+    ax4.set_xlabel("时间 (s)", color="#93A4BD", fontsize=9.5)
+    ax4.set_ylabel("RMS (dBFS)", color="#93A4BD", fontsize=9.5)
+    ax4.set_xlim(0.0, 10.0)
+    ax4.set_ylim(-45.0, 5.0)
+    ax4.legend(facecolor="#161D2B", edgecolor="#34435F", labelcolor="#F0F5FC", fontsize=8.5)
+
+    fig2.tight_layout(pad=1.6)
+    env_png = out_dir / "envelope_rt60_duck.png"
+    fig2.savefig(env_png, facecolor=fig2.get_facecolor())
+    plt.close(fig2)
+
+    return finalize_report(out_dir, "v0.3", checks, cpp_summary, spec_png, env_png)
+
+
 def finalize_report(
     out_dir: Path,
     stage: str,
@@ -1068,9 +1286,11 @@ def main() -> int:
         return analyze_v01(out_dir)
     if args.stage == "v0.2":
         return analyze_v02(out_dir)
+    if args.stage == "v0.3":
+        return analyze_v03(out_dir)
 
     print(
-        f"[ERROR] Stage '{args.stage}' analyzer is not implemented yet (currently v0.2).",
+        f"[ERROR] Stage '{args.stage}' analyzer is not implemented yet (currently v0.3).",
         file=sys.stderr,
     )
     return 2

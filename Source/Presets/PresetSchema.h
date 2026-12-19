@@ -21,8 +21,31 @@ inline constexpr const char* kLowCutHzParamId     = "low_cut_hz";
 inline constexpr const char* kHighCutHzParamId    = "high_cut_hz";
 inline constexpr const char* kDuckingParamId      = "ducking";
 inline constexpr const char* kColorModeParamId    = "color_mode";
-inline constexpr const char* kFreezeParamId       = "freeze";
-inline constexpr const char* kWidthParamId        = "width";
+inline constexpr const char* kFreezeParamId        = "freeze";
+inline constexpr const char* kWidthParamId         = "width";
+inline constexpr const char* kBassMultParamId      = "bass_mult";
+inline constexpr const char* kShimmerAmountParamId = "shimmer_amount";
+inline constexpr const char* kShimmerPitchParamId  = "shimmer_pitch";
+
+inline constexpr std::array<const char*, 17> kV03ParamIds {{
+    kModeParamId,
+    kMixParamId,
+    kPreDelayMsParamId,
+    kPreDelaySyncParamId,
+    kDecaySecParamId,
+    kSizeParamId,
+    kDampingParamId,
+    kModDepthParamId,
+    kLowCutHzParamId,
+    kHighCutHzParamId,
+    kDuckingParamId,
+    kColorModeParamId,
+    kFreezeParamId,
+    kWidthParamId,
+    kBassMultParamId,
+    kShimmerAmountParamId,
+    kShimmerPitchParamId
+}};
 
 inline constexpr std::array<const char*, 14> kV02ParamIds {{
     kModeParamId,
@@ -90,6 +113,15 @@ inline constexpr std::array<const char*, 13> kV01ParamIds {{
         juce::String::fromUTF8("清澈现代"),
         juce::String::fromUTF8("温暖模拟"),
         juce::String::fromUTF8("复古颗粒")
+    };
+}
+
+[[nodiscard]] inline juce::StringArray getShimmerPitchDisplayNames()
+{
+    return {
+        "+12st",
+        "+7st",
+        juce::String::fromUTF8("双声部")
     };
 }
 

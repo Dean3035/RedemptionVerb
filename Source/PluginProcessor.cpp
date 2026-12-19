@@ -22,26 +22,30 @@ RedemptionVerbProcessor::RedemptionVerbProcessor()
     lowCutHzParam     = apvts.getRawParameterValue(kLowCutHzParamId);
     highCutHzParam    = apvts.getRawParameterValue(kHighCutHzParamId);
     duckingParam      = apvts.getRawParameterValue(kDuckingParamId);
-    colorModeParam    = apvts.getRawParameterValue(kColorModeParamId);
-    freezeParam       = apvts.getRawParameterValue(kFreezeParamId);
-    widthParam        = apvts.getRawParameterValue(kWidthParamId);
+    colorModeParam     = apvts.getRawParameterValue(kColorModeParamId);
+    freezeParam        = apvts.getRawParameterValue(kFreezeParamId);
+    widthParam         = apvts.getRawParameterValue(kWidthParamId);
+    bassMultParam      = apvts.getRawParameterValue(kBassMultParamId);
+    shimmerAmountParam = apvts.getRawParameterValue(kShimmerAmountParamId);
+    shimmerPitchParam  = apvts.getRawParameterValue(kShimmerPitchParamId);
 
     jassert(modeParam && mixParam && preDelayMsParam && preDelaySyncParam
          && decaySecParam && sizeParam && dampingParam && modDepthParam
          && lowCutHzParam && highCutHzParam && duckingParam && colorModeParam
-         && freezeParam && widthParam);
+         && freezeParam && widthParam && bassMultParam && shimmerAmountParam && shimmerPitchParam);
 
-    // Wire Plate engine + Dual FDN Instance Slots (Slot A / Slot B) for zero-click crossfades
-    engineSwitcher.setEngines(&plateEngine, &fdnSlotA, &fdnSlotB);
+    // Wire all 5 engine instances: Plate + Dual FDN A/B + Shimmer + Nonlin
+    engineSwitcher.setEngines(&plateEngine, &fdnSlotA, &fdnSlotB, &shimmerEngine, &nonlinEngine);
 
-    // Unified 6-mode loudness calibration offsets (empirically calibrated against -18 dBFS pink noise,
-    // anchored to Plate = 0.0 dB so v0.1 presets preserve exact loudness; spread < 0.2 dB across all 6 spaces)
+    // Unified loudness calibration offsets (anchored to Plate = 0.0 dB @ -18 dBFS pink noise)
     engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Plate),      0.00f);
     engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Room),      -0.89f);
     engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Chamber),   +0.93f);
     engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Hall),      +2.86f);
     engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Cathedral), +4.28f);
     engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Space),     +5.01f);
+    engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Shimmer),   +5.17f);
+    engineSwitcher.setModeMakeupGainDb(static_cast<int>(redemption::dsp::ReverbMode::Nonlin),    +5.44f);
 
     // Initialize both A/B slots to default parameter values
     const auto initialParams = captureCurrentParams();
@@ -177,7 +181,29 @@ juce::AudioProcessorValueTreeState::ParameterLayout RedemptionVerbProcessor::cre
         100.0f,
         juce::AudioParameterFloatAttributes().withLabel("%")));
 
-    // v0.3 (`bass_mult`, `shimmer_amount`, `shimmer_pitch`) will be strictly appended here.
+    // #15 bass_mult (v0.3: LF decay multiplier 0.25x ~ 2.00x, default 1.00x)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kBassMultParamId, 1 },
+        juce::String::fromUTF8("低频倍率"),
+        makeSkewedRange(0.25f, 2.00f, 1.00f, 0.01f),
+        1.00f,
+        juce::AudioParameterFloatAttributes().withLabel("x")));
+
+    // #16 shimmer_amount (v0.3: Shimmer feedback pitch-shift blend 0% ~ 100%, default 35%)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kShimmerAmountParamId, 1 },
+        juce::String::fromUTF8("仙气比例"),
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f),
+        35.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // #17 shimmer_pitch (v0.3: +12st / +7st / 双声部, default +12st)
+    layout.add(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { kShimmerPitchParamId, 1 },
+        juce::String::fromUTF8("仙气音程"),
+        getShimmerPitchDisplayNames(),
+        0));
+
     return layout;
 }
 
@@ -275,12 +301,14 @@ void RedemptionVerbProcessor::processSubBlock(float* chL, float* chR, int numSam
     const float widthPct      = widthParam->load(std::memory_order_relaxed);
 
     redemption::dsp::EngineParams engParams;
-    engParams.decaySec     = decaySecParam->load(std::memory_order_relaxed);
-    engParams.sizeNorm     = std::clamp(sizeParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    engParams.dampingNorm  = std::clamp(dampingParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    engParams.modDepthNorm = std::clamp(modDepthParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
-    engParams.bassMult     = 1.0f; // exposed in v0.3
-    engParams.freeze       = (freezeParam->load(std::memory_order_relaxed) >= 0.5f);
+    engParams.decaySec          = decaySecParam->load(std::memory_order_relaxed);
+    engParams.sizeNorm          = std::clamp(sizeParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    engParams.dampingNorm       = std::clamp(dampingParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    engParams.modDepthNorm      = std::clamp(modDepthParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    engParams.bassMult          = std::clamp(bassMultParam->load(std::memory_order_relaxed), 0.25f, 2.00f);
+    engParams.shimmerAmountNorm = std::clamp(shimmerAmountParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    engParams.shimmerPitchIndex = juce::jlimit(0, 2, static_cast<int>(std::lround(shimmerPitchParam->load(std::memory_order_relaxed))));
+    engParams.freeze            = (freezeParam->load(std::memory_order_relaxed) >= 0.5f);
 
     if (! mixInitialized)
     {
@@ -468,7 +496,7 @@ void RedemptionVerbProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
 RedemptionVerbProcessor::ParamMap RedemptionVerbProcessor::captureCurrentParams() const
 {
     ParamMap result;
-    for (const char* id : redemption::presets::kV02ParamIds)
+    for (const char* id : redemption::presets::kV03ParamIds)
     {
         if (const auto* raw = apvts.getRawParameterValue(id))
             result[id] = raw->load(std::memory_order_relaxed);
@@ -478,7 +506,7 @@ RedemptionVerbProcessor::ParamMap RedemptionVerbProcessor::captureCurrentParams(
 
 void RedemptionVerbProcessor::restoreParams(const ParamMap& map, bool respectMixLock)
 {
-    for (const char* id : redemption::presets::kV02ParamIds)
+    for (const char* id : redemption::presets::kV03ParamIds)
     {
         if (respectMixLock && mixLock && std::string(id) == redemption::presets::kMixParamId)
             continue;

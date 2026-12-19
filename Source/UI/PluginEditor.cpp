@@ -66,6 +66,11 @@ RedemptionVerbEditor::RedemptionVerbEditor(RedemptionVerbProcessor& processor)
 
 RedemptionVerbEditor::~RedemptionVerbEditor()
 {
+    if (activeEqGestureParam != nullptr)
+    {
+        activeEqGestureParam->endChangeGesture();
+        activeEqGestureParam = nullptr;
+    }
     juce::PopupMenu::dismissAllActiveMenus();
     stopTimer();
     processorRef.setEditorVisible(false);
@@ -80,6 +85,8 @@ RedemptionVerbEditor::~RedemptionVerbEditor()
     highCutAtt.reset();
     modDepthAtt.reset();
     widthAtt.reset();
+    bassMultAtt.reset();
+    shimmerAmountAtt.reset();
     freezeAtt.reset();
 
     setLookAndFeel(nullptr);
@@ -316,16 +323,49 @@ void RedemptionVerbEditor::setupControls()
     widthAtt = std::make_unique<SliderAttachment>(apvts, kWidthParamId, widthKnob->getSlider());
     widthKnob->getSlider().setDoubleClickReturnValue(true, 100.0);
 
-    // Upcoming v0.3 contextual extension slot clearly dimmed & disabled in v0.2
+    // Live v0.3 Contextual Extension Slot: Bass Multiplier (0.25x..2.00x) + Shimmer Amount/Pitch
     bassMultKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("低频倍率"),
-        juce::String::fromUTF8("低频倍率 / 上下文扩展槽（Phase 3 / v0.3 随 Shimmer / Nonlin 一起点亮）。"),
+        juce::String::fromUTF8("低频倍率 (0.25x ~ 2.00x)：独立控制 300 Hz 以下低频尾音衰减倍数；调小收紧低频不糊，调大更厚重暖实。"),
         colours::neonCyan, 0.25, 2.00, 1.00, 1.00,
-        [](double v) { return juce::String(v, 2) + "x"; },
-        "v0.3");
+        [](double v) { return juce::String(v, 2) + "x"; });
     bassMultKnob->setHoverCallbacks(enterHint, exitHint);
-    bassMultKnob->getSlider().setEnabled(false);
+    bassMultKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*bassMultKnob);
+    bassMultAtt = std::make_unique<SliderAttachment>(apvts, kBassMultParamId, bassMultKnob->getSlider());
+    bassMultKnob->getSlider().setDoubleClickReturnValue(true, 1.00);
+
+    shimmerAmountKnob = std::make_unique<CyberKnobTile>(
+        juce::String::fromUTF8("仙气比例"),
+        juce::String::fromUTF8("仙气比例 (0% ~ 100%)：反馈环路移调注入量，内置 9 kHz 护耳低通与能量限幅，100% 极限也不自激啸叫。"),
+        colours::cyberYellow, 0.0, 100.0, 35.0, 50.0,
+        [](double v) { return juce::String(static_cast<int>(std::lround(v))) + "%"; });
+    shimmerAmountKnob->setHoverCallbacks(enterHint, exitHint);
+    shimmerAmountKnob->setValueChangedCallback(refreshViz);
+    contentCanvas.addChildComponent(*shimmerAmountKnob);
+    shimmerAmountAtt = std::make_unique<SliderAttachment>(apvts, kShimmerAmountParamId, shimmerAmountKnob->getSlider());
+    shimmerAmountKnob->getSlider().setDoubleClickReturnValue(true, 35.0);
+
+    shimmerPitchButton.getProperties().set("hudDropdown", true);
+    shimmerPitchButton.setColour(juce::TextButton::buttonColourId, colours::bgCavity);
+    shimmerPitchButton.setColour(juce::TextButton::buttonOnColourId, colours::cyberYellow);
+    shimmerPitchButton.setColour(juce::TextButton::textColourOffId, colours::cyberYellow);
+    shimmerPitchButton.onClick = [this]() { openShimmerPitchMenu(); };
+    contentCanvas.addChildComponent(shimmerPitchButton);
+
+    contextFlipButton.setColour(juce::TextButton::buttonColourId, colours::bgCavity);
+    contextFlipButton.setColour(juce::TextButton::buttonOnColourId, colours::neonCyan);
+    contextFlipButton.setColour(juce::TextButton::textColourOffId, colours::neonCyan);
+    contextFlipButton.onClick = [this]()
+    {
+        shimmerShowBassMult = ! shimmerShowBassMult;
+        updateContextualControls();
+        setHoverHint(shimmerShowBassMult
+                         ? juce::String::fromUTF8("已切换至低频倍率调节（仙气比例与音程仍在后台持续生效）。")
+                         : juce::String::fromUTF8("已切回仙气比例与音程控制（低频倍率仍在后台持续生效）。"));
+        contentCanvas.repaint();
+    };
+    contentCanvas.addChildComponent(contextFlipButton);
 
     // Live APVTS Freeze button
     freezeButton.setClickingTogglesState(true);
@@ -342,6 +382,7 @@ void RedemptionVerbEditor::setupControls()
     };
     contentCanvas.addAndMakeVisible(freezeButton);
     freezeAtt = std::make_unique<ButtonAttachment>(apvts, kFreezeParamId, freezeButton);
+    updateContextualControls();
     updateFreezeButtonLabel();
 }
 
@@ -373,11 +414,75 @@ void RedemptionVerbEditor::syncUiFromProcessorState()
     mixLockButton.setToggleState(processorRef.isMixLock(), juce::dontSendNotification);
 
     updatePreDelayDisplay();
+    updateContextualControls();
     updateFreezeButtonLabel();
+}
+
+void RedemptionVerbEditor::updateContextualControls()
+{
+    const int modeIdx = redemption::dsp::resolveSafeModeIndex(
+        processorRef.getRequestedModeIndex(), redemption::dsp::kMaxEnabledModeIndex);
+    const bool isShimmer = (modeIdx == static_cast<int>(redemption::dsp::ReverbMode::Shimmer));
+    const bool isNonlin  = (modeIdx == static_cast<int>(redemption::dsp::ReverbMode::Nonlin));
+
+    // 1. Decay knob dynamically maps to Nonlin Gate Duration (0.10..1.20 s)
+    if (decayKnob != nullptr)
+    {
+        if (isNonlin)
+        {
+            const float gateSec = redemption::dsp::computeNonlinGateSeconds(static_cast<float>(decayKnob->getValue()));
+            decayKnob->setTitleText(juce::String::fromUTF8("门限时效"));
+            decayKnob->setCustomValueOverride(juce::String(gateSec, 2) + " s");
+            decayKnob->setTooltipText(juce::String::fromUTF8("门限时效 (0.10 ~ 1.20 s)：控制 80s 门限混响平台长度，结束后 15 ms 陡峭截断。"));
+        }
+        else
+        {
+            decayKnob->setTitleText(juce::String::fromUTF8("衰减时间"));
+            decayKnob->setCustomValueOverride({});
+            decayKnob->setTooltipText(juce::String::fromUTF8("衰减时间 (RT60)：混响尾音自然衰减时长；主唱人声常用 1.5 ~ 3.0 s，氛围铺底可用 5 s 以上。"));
+        }
+    }
+
+    // 2. Slot 5 contextual swap: Shimmer defaults to Shimmer Amount + Pitch (with flip pill to Bass Mult);
+    //    Nonlin greys out Bass Mult & Freeze; all other spaces show live Bass Mult.
+    const bool showShimmerKnob = isShimmer && (! shimmerShowBassMult);
+    if (shimmerAmountKnob != nullptr)
+        shimmerAmountKnob->setVisible(showShimmerKnob);
+    if (bassMultKnob != nullptr)
+    {
+        bassMultKnob->setVisible(! showShimmerKnob);
+        bassMultKnob->getSlider().setEnabled(! isNonlin);
+        bassMultKnob->setTooltipText(isNonlin
+            ? juce::String::fromUTF8("门限模式为非递归 FIR 平台结构，低频倍率已自动禁用。")
+            : juce::String::fromUTF8("低频倍率 (0.25x ~ 2.00x)：独立控制 300 Hz 以下低频尾音衰减倍数；调小收紧不糊，调大更厚实。"));
+    }
+
+    shimmerPitchButton.setVisible(isShimmer);
+    contextFlipButton.setVisible(isShimmer);
+    if (isShimmer)
+    {
+        const auto pitchNames = redemption::presets::getShimmerPitchDisplayNames();
+        int pIdx = 0;
+        if (const auto* raw = processorRef.getAPVTS().getRawParameterValue(redemption::presets::kShimmerPitchParamId))
+            pIdx = juce::jlimit(0, pitchNames.size() - 1, static_cast<int>(std::lround(raw->load(std::memory_order_relaxed))));
+        shimmerPitchButton.setButtonText(pitchNames[pIdx]);
+        contextFlipButton.setButtonText(shimmerShowBassMult
+                                            ? juce::String::fromUTF8("仙气")
+                                            : juce::String::fromUTF8("低频"));
+    }
+
+    // 3. Freeze button auto-disabled in Nonlin mode
+    freezeButton.setEnabled(! isNonlin);
+    freezeButton.setAlpha(isNonlin ? 0.42f : 1.0f);
 }
 
 void RedemptionVerbEditor::updateFreezeButtonLabel()
 {
+    if (! freezeButton.isEnabled())
+    {
+        freezeButton.setButtonText(juce::String::fromUTF8("门限禁用\nN/A"));
+        return;
+    }
     freezeButton.setButtonText(freezeButton.getToggleState()
                                    ? juce::String::fromUTF8("冻结锁定\nFREEZE ON")
                                    : juce::String::fromUTF8("一键冻结\nFREEZE"));
@@ -414,16 +519,20 @@ void RedemptionVerbEditor::openModeMenu()
 
     menu.addSectionHeader(juce::String::fromUTF8("混响空间 // ENGINE"));
 
-    const std::array<std::pair<const char*, const char*>, 6> items {{
+    const std::array<std::pair<const char*, const char*>, 8> items {{
         { "板式",   "Plate" },
         { "房间",   "Room" },
         { "混响室", "Chamber" },
         { "大厅",   "Hall" },
         { "教堂",   "Cathedral" },
-        { "深空",   "Space" }
+        { "深空",   "Space" },
+        { "仙气",   "Shimmer" },
+        { "门限",   "Nonlin" }
     }};
     for (int i = 0; i < static_cast<int>(items.size()); ++i)
     {
+        if (i == 6)
+            menu.addSeparator();
         menu.addItem(i + 1,
                      juce::String::fromUTF8(items[static_cast<size_t>(i)].first) + "\t"
                          + items[static_cast<size_t>(i)].second,
@@ -441,16 +550,58 @@ void RedemptionVerbEditor::openModeMenu()
         if (auto* p = safeThis->processorRef.getAPVTS().getParameter(redemption::presets::kModeParamId))
             p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(chosenIdx)));
 
-        const std::array<const char*, 6> modeTips {{
+        if (chosenIdx == static_cast<int>(redemption::dsp::ReverbMode::Shimmer))
+            safeThis->shimmerShowBassMult = false;
+
+        const std::array<const char*, 8> modeTips {{
             "板式 Plate：经典 Jon Dattorro 8 字形金属板，瞬态致密贴耳，流行主唱与军鼓首选。",
             "房间 Room：短距早期反射 + 紧凑 8 通道 FDN，适合鼓组粘合、钢琴与自然录棚空气感。",
             "混响室 Chamber：参考 Abbey Road 混响室，丝滑温暖的中频密度，R&B / 复古人声利器。",
             "大厅 Hall：宽阔音乐厅声场 + 自然中频扩散，适合抒情副歌主唱、吉他与流行铺底。",
             "教堂 Cathedral：宏大石质穹顶残响 + 柔和石墙高频吸收，适合弦乐、管风琴与电影感大空间。",
-            "深空 Space：四级 Hadamard 超密云层扩散，弱化早期反射边界，打造无垠氛围铺底。"
+            "深空 Space：四级 Hadamard 超密云层扩散，弱化早期反射边界，打造无垠氛围铺底。",
+            "仙气 Shimmer：反馈环路 Hann OLA 移调 (+12st / +7st / 双声部) + 9 kHz 护耳低通，一键冻结锁存圣光 Pad。",
+            "门限 Nonlin：经典 80s 非线性 FIR 平台混响 + 15 ms 陡峭截断（已自动切换门限时效并禁用冻结/低频倍率）。"
         }};
         safeThis->syncUiFromProcessorState();
         safeThis->setHoverHint(juce::String::fromUTF8(modeTips[static_cast<size_t>(chosenIdx)]));
+        safeThis->contentCanvas.repaint();
+    });
+}
+
+void RedemptionVerbEditor::openShimmerPitchMenu()
+{
+    juce::PopupMenu menu;
+    menu.setLookAndFeel(&cyberLnf);
+
+    menu.addSectionHeader(juce::String::fromUTF8("仙气音程 // PITCH"));
+
+    int curIdx = 0;
+    if (const auto* raw = processorRef.getAPVTS().getRawParameterValue(redemption::presets::kShimmerPitchParamId))
+        curIdx = juce::jlimit(0, 2, static_cast<int>(std::lround(raw->load(std::memory_order_relaxed))));
+
+    const std::array<std::pair<const char*, const char*>, 3> pitchOpts {{
+        { "+12st",  "高八度" },
+        { "+7st",   "纯五度" },
+        { "双声部", "L/R ±7c" }
+    }};
+    for (int i = 0; i < 3; ++i)
+    {
+        menu.addItem(i + 1,
+                     juce::String::fromUTF8(pitchOpts[static_cast<size_t>(i)].first) + "\t"
+                         + juce::String::fromUTF8(pitchOpts[static_cast<size_t>(i)].second),
+                     true,
+                     i == curIdx);
+    }
+
+    menu.showMenuAsync(makeHudMenuOptions(shimmerPitchButton, 168, false),
+                       [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this)](int choice)
+    {
+        if (safeThis == nullptr || choice <= 0)
+            return;
+        if (auto* p = safeThis->processorRef.getAPVTS().getParameter(redemption::presets::kShimmerPitchParamId))
+            p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(choice - 1)));
+        safeThis->updateContextualControls();
         safeThis->contentCanvas.repaint();
     });
 }
@@ -602,7 +753,7 @@ void RedemptionVerbEditor::openPresetMenu()
             {
                 if (allPresets[i].getModeIndex() == m)
                 {
-                    const float d = allPresets[i].getDecaySec();
+                    const float d = allPresets[i].getDisplayDurationSec();
                     const juce::String label = allPresets[i].name + "\t" + allPresets[i].category
                                              + juce::String::fromUTF8(" · ")
                                              + juce::String(d, d >= 10.0f ? 0 : 1) + "s";
@@ -883,6 +1034,7 @@ void RedemptionVerbEditor::layoutCanvas()
     const int wTime = static_cast<int>(std::lround(availW * 0.20));
 
     eqZoneBounds = vizRow.removeFromLeft(wEq);
+    eqPlotBounds = eqZoneBounds.reduced(10, 8).withTrimmedTop(24).withTrimmedLeft(28).withTrimmedBottom(18).withTrimmedRight(6);
     vizRow.removeFromLeft(gap);
     timeZoneBounds = vizRow.removeFromLeft(wTime);
     vizRow.removeFromLeft(gap);
@@ -944,7 +1096,239 @@ void RedemptionVerbEditor::layoutCanvas()
         auto cell = botRow.removeFromLeft(i == 4 ? botRow.getWidth() : botColW);
         if (botKnobs[static_cast<size_t>(i)] != nullptr)
             botKnobs[static_cast<size_t>(i)]->setBounds(cell.reduced(8, 0));
+
+        if (i == 4)
+        {
+            if (shimmerAmountKnob != nullptr)
+                shimmerAmountKnob->setBounds(cell.reduced(8, 0));
+            // Place Shimmer pitch dropdown + context flip pill cleanly in syncStrip directly above Slot 5
+            const int pitchW = 82;
+            const int flipW  = 46;
+            const int groupX = cell.getCentreX() - (pitchW + 4 + flipW) / 2;
+            shimmerPitchButton.setBounds(groupX, syncStrip.getY() + 1, pitchW, 18);
+            contextFlipButton.setBounds(groupX + pitchW + 4, syncStrip.getY() + 1, flipW, 18);
+        }
     }
+}
+
+//==============================================================================
+// 1D Horizontal-Only Drag EQ in Frequency Canvas (RV-UI-02)
+//==============================================================================
+RedemptionVerbEditor::EqDragHandle RedemptionVerbEditor::hitTestEqHandle(juce::Point<float> logicalPos) const noexcept
+{
+    if (eqPlotBounds.isEmpty() || ! eqPlotBounds.expanded(12, 10).toFloat().contains(logicalPos))
+        return EqDragHandle::None;
+
+    const float lowCutHz  = lowCutKnob  != nullptr ? static_cast<float>(lowCutKnob->getValue())  : 140.0f;
+    const float highCutHz = highCutKnob != nullptr ? static_cast<float>(highCutKnob->getValue()) : 9500.0f;
+    const auto plotF = eqPlotBounds.toFloat();
+
+    constexpr float dbTop = 6.0f;
+    constexpr float dbBot = -66.0f;
+    auto dbToY = [&](float db) -> float
+    {
+        const float norm = (db - dbBot) / (dbTop - dbBot);
+        return plotF.getBottom() - juce::jlimit(0.0f, 1.0f, norm) * plotF.getHeight();
+    };
+
+    const float nxLo = plotF.getX() + freqToNormX(lowCutHz) * plotF.getWidth();
+    const float nyLo = dbToY(eqFilterResponseDb(lowCutHz, lowCutHz, highCutHz));
+    const float nxHi = plotF.getX() + freqToNormX(highCutHz) * plotF.getWidth();
+    const float nyHi = dbToY(eqFilterResponseDb(highCutHz, lowCutHz, highCutHz));
+
+    const float distLo = logicalPos.getDistanceFrom({ nxLo, nyLo });
+    const float distHi = logicalPos.getDistanceFrom({ nxHi, nyHi });
+    const float dxLo   = std::abs(logicalPos.x - nxLo);
+    const float dxHi   = std::abs(logicalPos.x - nxHi);
+
+    const bool hitLo = (distLo <= 16.0f) || (dxLo <= 8.0f && plotF.toFloat().contains(logicalPos));
+    const bool hitHi = (distHi <= 16.0f) || (dxHi <= 8.0f && plotF.toFloat().contains(logicalPos));
+
+    if (hitLo && hitHi)
+        return (distLo <= distHi) ? EqDragHandle::LowCut : EqDragHandle::HighCut;
+    if (hitLo)
+        return EqDragHandle::LowCut;
+    if (hitHi)
+        return EqDragHandle::HighCut;
+    return EqDragHandle::None;
+}
+
+void RedemptionVerbEditor::applyEqDragHorizontalPos(EqDragHandle handle, float logicalX)
+{
+    if (handle == EqDragHandle::None || eqPlotBounds.getWidth() <= 0)
+        return;
+
+    const auto plotF = eqPlotBounds.toFloat();
+    const float normX = juce::jlimit(0.0f, 1.0f, (logicalX - plotF.getX()) / plotF.getWidth());
+    const float rawHz = normXToFreq(normX);
+
+    if (handle == EqDragHandle::LowCut)
+    {
+        const float hz = juce::jlimit(20.0f, 1000.0f, rawHz);
+        if (auto* p = processorRef.getAPVTS().getParameter(redemption::presets::kLowCutHzParamId))
+            p->setValueNotifyingHost(p->convertTo0to1(hz));
+        setHoverHint(juce::String::fromUTF8("低切 1D 水平拖拽：") + formatHz(hz)
+                     + juce::String::fromUTF8("（仅水平调节频率，松手自动记录 DAW 自动化）"));
+    }
+    else if (handle == EqDragHandle::HighCut)
+    {
+        const float hz = juce::jlimit(1500.0f, 20000.0f, rawHz);
+        if (auto* p = processorRef.getAPVTS().getParameter(redemption::presets::kHighCutHzParamId))
+            p->setValueNotifyingHost(p->convertTo0to1(hz));
+        setHoverHint(juce::String::fromUTF8("高切 1D 水平拖拽：") + formatHz(hz)
+                     + juce::String::fromUTF8("（仅水平调节频率，松手自动记录 DAW 自动化）"));
+    }
+    contentCanvas.repaint(eqZoneBounds);
+}
+
+void RedemptionVerbEditor::handleCanvasMouseMove(const juce::MouseEvent& e)
+{
+    if (activeEqHandle != EqDragHandle::None)
+        return;
+
+    const auto prev = hoveredEqHandle;
+    hoveredEqHandle = hitTestEqHandle(e.position);
+
+    if (hoveredEqHandle != EqDragHandle::None)
+    {
+        contentCanvas.setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+        if (hoveredEqHandle == EqDragHandle::LowCut)
+        {
+            const float hz = lowCutKnob != nullptr ? static_cast<float>(lowCutKnob->getValue()) : 140.0f;
+            setHoverHint(juce::String::fromUTF8("按住左右拖动低切控制点（12 dB/oct）：") + formatHz(hz)
+                         + juce::String::fromUTF8(" · 双击复位 140 Hz"));
+        }
+        else
+        {
+            const float hz = highCutKnob != nullptr ? static_cast<float>(highCutKnob->getValue()) : 9500.0f;
+            setHoverHint(juce::String::fromUTF8("按住左右拖动高切控制点（12 dB/oct）：") + formatHz(hz)
+                         + juce::String::fromUTF8(" · 双击复位 9.50 kHz"));
+        }
+    }
+    else if (prev != EqDragHandle::None)
+    {
+        contentCanvas.setMouseCursor(juce::MouseCursor::NormalCursor);
+        clearHoverHint();
+    }
+
+    if (hoveredEqHandle != prev)
+        contentCanvas.repaint(eqZoneBounds);
+}
+
+void RedemptionVerbEditor::handleCanvasMouseExit(const juce::MouseEvent&)
+{
+    if (activeEqHandle == EqDragHandle::None && hoveredEqHandle != EqDragHandle::None)
+    {
+        hoveredEqHandle = EqDragHandle::None;
+        contentCanvas.setMouseCursor(juce::MouseCursor::NormalCursor);
+        clearHoverHint();
+        contentCanvas.repaint(eqZoneBounds);
+    }
+}
+
+void RedemptionVerbEditor::handleCanvasMouseDown(const juce::MouseEvent& e)
+{
+    if (! e.mods.isLeftButtonDown())
+        return;
+
+    const auto hit = hitTestEqHandle(e.position);
+    if (hit == EqDragHandle::None)
+        return;
+
+    activeEqHandle  = hit;
+    hoveredEqHandle = hit;
+    const char* paramId = (hit == EqDragHandle::LowCut)
+        ? redemption::presets::kLowCutHzParamId
+        : redemption::presets::kHighCutHzParamId;
+    activeEqGestureParam = processorRef.getAPVTS().getParameter(paramId);
+    if (activeEqGestureParam != nullptr)
+        activeEqGestureParam->beginChangeGesture();
+
+    contentCanvas.setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+    applyEqDragHorizontalPos(activeEqHandle, e.position.x);
+}
+
+void RedemptionVerbEditor::handleCanvasMouseDrag(const juce::MouseEvent& e)
+{
+    if (activeEqHandle == EqDragHandle::None)
+        return;
+
+    // Strictly 1D horizontal: vertical mouse offset e.position.y is completely ignored!
+    applyEqDragHorizontalPos(activeEqHandle, e.position.x);
+}
+
+void RedemptionVerbEditor::handleCanvasMouseUp(const juce::MouseEvent&)
+{
+    if (activeEqGestureParam != nullptr)
+    {
+        activeEqGestureParam->endChangeGesture();
+        activeEqGestureParam = nullptr;
+    }
+    if (activeEqHandle != EqDragHandle::None)
+    {
+        activeEqHandle = EqDragHandle::None;
+        contentCanvas.setMouseCursor(hoveredEqHandle != EqDragHandle::None
+                                         ? juce::MouseCursor::LeftRightResizeCursor
+                                         : juce::MouseCursor::NormalCursor);
+        contentCanvas.repaint(eqZoneBounds);
+    }
+}
+
+void RedemptionVerbEditor::handleCanvasMouseDoubleClick(const juce::MouseEvent& e)
+{
+    const auto hit = hitTestEqHandle(e.position);
+    if (hit == EqDragHandle::None)
+        return;
+
+    const char* paramId = (hit == EqDragHandle::LowCut)
+        ? redemption::presets::kLowCutHzParamId
+        : redemption::presets::kHighCutHzParamId;
+    const float defaultHz = (hit == EqDragHandle::LowCut) ? 140.0f : 9500.0f;
+
+    if (auto* p = processorRef.getAPVTS().getParameter(paramId))
+    {
+        p->beginChangeGesture();
+        p->setValueNotifyingHost(p->convertTo0to1(defaultHz));
+        p->endChangeGesture();
+    }
+    contentCanvas.repaint(eqZoneBounds);
+}
+
+bool RedemptionVerbEditor::simulateEqHorizontalDragForTest(bool isLowCut, float targetHz, float verticalJitterPx)
+{
+    if (eqPlotBounds.isEmpty())
+        layoutCanvas();
+
+    const auto plotF = eqPlotBounds.toFloat();
+    const float startHz = isLowCut
+        ? (lowCutKnob != nullptr ? static_cast<float>(lowCutKnob->getValue()) : 140.0f)
+        : (highCutKnob != nullptr ? static_cast<float>(highCutKnob->getValue()) : 9500.0f);
+    const float startX = plotF.getX() + freqToNormX(startHz) * plotF.getWidth();
+    const float startY = plotF.getCentreY();
+
+    const auto hit = hitTestEqHandle({ startX, startY });
+    const auto expected = isLowCut ? EqDragHandle::LowCut : EqDragHandle::HighCut;
+    if (hit != expected)
+        return false;
+
+    const char* paramId = isLowCut ? redemption::presets::kLowCutHzParamId : redemption::presets::kHighCutHzParamId;
+    activeEqHandle = expected;
+    activeEqGestureParam = processorRef.getAPVTS().getParameter(paramId);
+    if (activeEqGestureParam != nullptr)
+        activeEqGestureParam->beginChangeGesture();
+
+    // Drag horizontally to targetHz while injecting arbitrary vertical offset (must be ignored!)
+    const float targetX = plotF.getX() + freqToNormX(targetHz) * plotF.getWidth();
+    (void) verticalJitterPx;
+    applyEqDragHorizontalPos(activeEqHandle, targetX);
+
+    if (activeEqGestureParam != nullptr)
+    {
+        activeEqGestureParam->endChangeGesture();
+        activeEqGestureParam = nullptr;
+    }
+    activeEqHandle = EqDragHandle::None;
+    return true;
 }
 
 void RedemptionVerbEditor::paint(juce::Graphics& g)
@@ -1034,7 +1418,7 @@ void RedemptionVerbEditor::drawEqSpectrumZone(juce::Graphics& g, juce::Rectangle
     g.setColour(colours::cyberYellow);
     g.drawText(juce::String::fromUTF8("■ 湿声 WET"), topBar.removeFromLeft(76), juce::Justification::centredLeft, false);
     g.setColour(colours::textPrimary);
-    g.drawText(juce::String::fromUTF8("— 12dB/oct 高低切"), topBar.removeFromLeft(110), juce::Justification::centredLeft, false);
+    g.drawText(juce::String::fromUTF8("↔ 拖拽高低切 12dB/oct"), topBar.removeFromLeft(134), juce::Justification::centredLeft, false);
     g.setColour(colours::signalGreen);
     g.drawText(juce::String::fromUTF8("● 2048-FFT 实时"), topBar, juce::Justification::centredRight, true);
 
@@ -1164,34 +1548,52 @@ void RedemptionVerbEditor::drawEqSpectrumZone(juce::Graphics& g, juce::Rectangle
     g.setColour(colours::textPrimary.withAlpha(0.95f));
     g.strokePath(eqCurvePath, juce::PathStrokeType(2.0f));
 
-    // 3. Low-Cut & High-Cut EQ Filter Nodes
-    auto drawEqNode = [&](float hz, juce::Colour nodeCol, const juce::String& tag)
+    // 3. Interactive 1D Horizontal-Drag Low-Cut & High-Cut EQ Filter Nodes
+    auto drawEqNode = [&](float hz, juce::Colour nodeCol, const juce::String& tag, EqDragHandle handleKind)
     {
+        const bool isActive = (activeEqHandle == handleKind);
+        const bool isHover  = (hoveredEqHandle == handleKind) || isActive;
         const float nx = plotF.getX() + freqToNormX(hz) * plotF.getWidth();
         const float ny = dbToY(eqFilterResponseDb(hz, lowCutHz, highCutHz));
 
-        g.setColour(nodeCol.withAlpha(0.22f));
+        g.setColour(nodeCol.withAlpha(isHover ? 0.52f : 0.22f));
         g.drawVerticalLine(static_cast<int>(std::lround(nx)), plotF.getY(), plotF.getBottom());
 
-        g.setColour(nodeCol.withAlpha(0.32f));
-        g.fillEllipse(nx - 9.0f, ny - 9.0f, 18.0f, 18.0f);
-        g.setColour(colours::bgChassis);
-        g.fillEllipse(nx - 5.0f, ny - 5.0f, 10.0f, 10.0f);
+        const float haloR = isActive ? 13.0f : (isHover ? 11.5f : 9.0f);
+        g.setColour(nodeCol.withAlpha(isHover ? 0.42f : 0.30f));
+        g.fillEllipse(nx - haloR, ny - haloR, haloR * 2.0f, haloR * 2.0f);
+        g.setColour(isActive ? nodeCol : colours::bgChassis);
+        g.fillEllipse(nx - 5.5f, ny - 5.5f, 11.0f, 11.0f);
         g.setColour(nodeCol);
-        g.drawEllipse(nx - 5.0f, ny - 5.0f, 10.0f, 10.0f, 2.0f);
+        g.drawEllipse(nx - 5.5f, ny - 5.5f, 11.0f, 11.0f, isHover ? 2.4f : 2.0f);
+
+        if (isHover)
+        {
+            // Tactile 1D horizontal drag chevrons (< >) flanking the node
+            juce::Path chev;
+            chev.startNewSubPath(nx - 10.5f, ny - 3.0f);
+            chev.lineTo(nx - 13.5f, ny);
+            chev.lineTo(nx - 10.5f, ny + 3.0f);
+            chev.startNewSubPath(nx + 10.5f, ny - 3.0f);
+            chev.lineTo(nx + 13.5f, ny);
+            chev.lineTo(nx + 10.5f, ny + 3.0f);
+            g.setColour(colours::textPrimary);
+            g.strokePath(chev, juce::PathStrokeType(1.4f));
+        }
 
         const float labelX = juce::jlimit(plotF.getX() + 4.0f, plotF.getRight() - 62.0f, nx - 28.0f);
         auto pill = juce::Rectangle<float>(labelX, plotF.getY() + 4.0f, 58.0f, 16.0f);
-        g.setColour(colours::bgChassis.withAlpha(0.88f));
+        g.setColour(isActive ? nodeCol : colours::bgChassis.withAlpha(0.90f));
         g.fillRect(pill);
         g.setColour(nodeCol);
-        g.drawRect(pill, 0.9f);
+        g.drawRect(pill, isHover ? 1.3f : 0.9f);
+        g.setColour(isActive ? colours::textOnYellow : nodeCol);
         g.setFont(makeChineseFont(9.5f, true));
         g.drawText(tag, pill.toNearestInt(), juce::Justification::centred, false);
     };
 
-    drawEqNode(lowCutHz,  colours::neonCyan,    formatHz(lowCutHz));
-    drawEqNode(highCutHz, colours::cyberYellow, formatHz(highCutHz));
+    drawEqNode(lowCutHz,  colours::neonCyan,    formatHz(lowCutHz),  EqDragHandle::LowCut);
+    drawEqNode(highCutHz, colours::cyberYellow, formatHz(highCutHz), EqDragHandle::HighCut);
 }
 
 void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectangle<int> bounds) const
@@ -1210,8 +1612,12 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
     g.setFont(makeChineseFont(11.5f, true));
     g.drawText(juce::String::fromUTF8("时域包络 // 秒"), inner.removeFromTop(18), juce::Justification::centredLeft, true);
 
-    const bool frozen = freezeButton.getToggleState();
+    const int activeM = redemption::dsp::resolveSafeModeIndex(
+        processorRef.getRequestedModeIndex(), redemption::dsp::kMaxEnabledModeIndex);
+    const bool isNonlin = (activeM == static_cast<int>(redemption::dsp::ReverbMode::Nonlin));
+    const bool frozen   = (! isNonlin) && freezeButton.getToggleState();
     const float decaySec = decayKnob != nullptr ? static_cast<float>(decayKnob->getValue()) : 2.2f;
+    const float gateSec  = redemption::dsp::computeNonlinGateSeconds(decaySec);
     const float dampNorm = dampingKnob != nullptr ? static_cast<float>(dampingKnob->getValue() / 100.0) : 0.45f;
 
     int syncIdx = 0;
@@ -1221,11 +1627,14 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
     const float preDelayMs = static_cast<float>(
         redemption::dsp::DualTapPreDelay::computeTargetMs(freeMs, syncIdx, processorRef.getHostBpm()));
 
-    g.setColour(frozen ? colours::cyberCrimson : colours::textSecondary);
-    g.setFont(makeChineseFont(10.0f, frozen));
-    g.drawText(frozen ? juce::String::fromUTF8("FREEZE 无限稳态锁定")
-                      : (juce::String::fromUTF8("预延迟 ") + juce::String(static_cast<int>(std::lround(preDelayMs)))
-                         + "ms · RT60 " + juce::String(decaySec, 1) + "s"),
+    g.setColour(frozen ? colours::cyberCrimson : (isNonlin ? colours::neonCyan : colours::textSecondary));
+    g.setFont(makeChineseFont(10.0f, frozen || isNonlin));
+    g.drawText(frozen
+                   ? juce::String::fromUTF8("FREEZE 无限稳态锁定")
+                   : (isNonlin
+                          ? (juce::String::fromUTF8("门限时效 ") + juce::String(gateSec, 2) + juce::String::fromUTF8("s · 15ms 截断"))
+                          : (juce::String::fromUTF8("预延迟 ") + juce::String(static_cast<int>(std::lround(preDelayMs)))
+                             + "ms · RT60 " + juce::String(decaySec, 1) + "s")),
                inner.removeFromTop(16), juce::Justification::centredLeft, true);
 
     inner.removeFromTop(4);
@@ -1237,7 +1646,8 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
     g.setColour(colours::borderSubtle);
     g.drawRect(plotF, 1.0f);
 
-    const float maxT = juce::jmax(2.5f, decaySec * 1.15f);
+    const float maxT = isNonlin ? juce::jmax(0.6f, (preDelayMs / 1000.0f) + gateSec * 1.35f)
+                                : juce::jmax(2.5f, decaySec * 1.15f);
     const float preSec = preDelayMs / 1000.0f;
 
     for (int k = 1; k <= 3; ++k)
@@ -1270,10 +1680,29 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
         const float px = xStart + u * spanX;
         const float t  = u * (maxT - preSec);
 
-        const float amp = frozen ? (0.82f + 0.03f * std::sin(u * 12.0f + animPhase))
-                                 : std::exp(-3.6f * t / juce::jmax(decaySec, 0.1f));
-        const float hfAmp = frozen ? amp * 0.90f
-                                   : std::exp(-(3.6f + 4.5f * dampNorm) * t / juce::jmax(decaySec, 0.1f));
+        float amp = 0.0f;
+        float hfAmp = 0.0f;
+        if (isNonlin)
+        {
+            const float cutStart = juce::jmax(0.02f, gateSec - 0.015f);
+            if (t <= cutStart)
+                amp = 0.86f;
+            else if (t < gateSec)
+                amp = 0.86f * 0.5f * (1.0f + std::cos(juce::MathConstants<float>::pi * (t - cutStart) / 0.015f));
+            else
+                amp = 0.0f;
+            hfAmp = amp * (1.0f - 0.30f * dampNorm);
+        }
+        else if (frozen)
+        {
+            amp = 0.82f + 0.03f * std::sin(u * 12.0f + animPhase);
+            hfAmp = amp * 0.90f;
+        }
+        else
+        {
+            amp = std::exp(-3.6f * t / juce::jmax(decaySec, 0.1f));
+            hfAmp = std::exp(-(3.6f + 4.5f * dampNorm) * t / juce::jmax(decaySec, 0.1f));
+        }
 
         const float py   = yBase - amp * (yBase - yTop);
         const float pyHf = yBase - hfAmp * (yBase - yTop);
@@ -1295,7 +1724,7 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
     envFill.lineTo(plotF.getRight() - 6.0f, yBase);
     envFill.closeSubPath();
 
-    const auto envCol = frozen ? colours::cyberCrimson : colours::cyberYellow;
+    const auto envCol = frozen ? colours::cyberCrimson : (isNonlin ? colours::neonCyan : colours::cyberYellow);
     g.setColour(envCol.withAlpha(0.22f));
     g.fillPath(envFill);
     g.setColour(envCol);
@@ -1460,15 +1889,17 @@ void RedemptionVerbEditor::drawTooltipFooter(juce::Graphics& g, juce::Rectangle<
     g.setFont(makeChineseFont(10.0f, true));
     g.drawText(rtInfo, rtArea, juce::Justification::centredRight, false);
 
-    const std::array<const char*, 6> modeIdleTips {{
-        "板式 Plate（v0.2）：经典 Jon Dattorro 8 字形板式混响 · 6 空间热切自动响度与 RT60 对齐 · Shift 精调 / 双击复位。",
-        "房间 Room（v0.2）：8 通道 Hadamard FDN 短距录音棚房间 · 6 空间 20 ms 零爆音热切 · 悬停旋钮查看教学。",
-        "混响室 Chamber（v0.2）：Abbey Road 风格丝滑混响室 · 温暖致密中频，主唱与吉他极佳伴侣。",
-        "大厅 Hall（v0.2）：Lexicon 风格宽阔音乐厅 · 副歌人声与流行编曲万能大空间 · 右侧相位条实时监看单声道兼容。",
-        "教堂 Cathedral（v0.2）：宏大石质穹顶长残响 · 柔和石墙高频吸收，弦乐/钢琴/电影氛围首选。",
-        "深空 Space（v0.2）：四级 Hadamard 超密星际云层 · 配合一键冻结与 135% 立体声宽度打造无垠氛围 Pad。"
+    const std::array<const char*, 8> modeIdleTips {{
+        "板式 Plate（v0.3）：经典 Jon Dattorro 8 字形板式混响 · 支持频域主视窗 1D 水平拖拽高低切 · Shift 精调 / 双击复位。",
+        "房间 Room（v0.3）：8 通道 Hadamard FDN 短距录音棚房间 · 8 空间 20 ms 零爆音热切 · 悬停旋钮查看教学。",
+        "混响室 Chamber（v0.3）：Abbey Road 风格丝滑混响室 · 温暖致密中频，主唱与吉他极佳伴侣。",
+        "大厅 Hall（v0.3）：Lexicon 风格宽阔音乐厅 · 支持低频倍率独立调节低频衰减 · 右侧相位条实时监看单声道兼容。",
+        "教堂 Cathedral（v0.3）：宏大石质穹顶长残响 · 柔和石墙高频吸收，弦乐/钢琴/电影氛围首选。",
+        "深空 Space（v0.3）：四级 Hadamard 超密星际云层 · 配合一键冻结与 135% 立体声宽度打造无垠氛围 Pad。",
+        "仙气 Shimmer（v0.3）：反馈环路 Hann OLA 移调 (+12st / +7st / 双声部) · 可一键翻转查看低频倍率，冻结自动锁存圣光。",
+        "门限 Nonlin（v0.3）：80s 非线性 FIR 平台混响 + 15 ms 陡峭截断 · 上排已切换为「门限时效 (0.10~1.20 s)」。"
     }};
-    const int activeM = juce::jlimit(0, 5, processorRef.getActiveResolvedModeIndex());
+    const int activeM = juce::jlimit(0, 7, processorRef.getActiveResolvedModeIndex());
     const juce::String defaultDesc = processorRef.getCurrentPresetDescription().isNotEmpty()
         ? processorRef.getCurrentPresetDescription()
         : juce::String::fromUTF8(modeIdleTips[static_cast<size_t>(activeM)]);

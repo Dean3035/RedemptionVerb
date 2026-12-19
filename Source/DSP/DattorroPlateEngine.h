@@ -73,8 +73,9 @@ public:
         inBwAlpha = std::exp(-static_cast<float>(kTwoPi * std::min(16500.0, sr * 0.42) / sr));
         dcAlpha   = std::exp(-static_cast<float>(kTwoPi * 5.0 / sr));
 
-        // Low-shelf crossover (~250 Hz) prepared for Phase 3 bass_mult hook
-        bassShelfAlpha = std::exp(-static_cast<float>(kTwoPi * 250.0 / sr));
+        // Low-shelf crossover (~200 Hz) for v0.3 dual-band bass_mult damping (clean 125 Hz vs 1 kHz separation)
+        bassShelfAlpha  = std::exp(-static_cast<float>(kTwoPi * 200.0 / sr));
+        bassSmoothCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(0.025 * sr));
 
         // Quadrature LFO rates (prime ratio avoids beating)
         lfoIncA = static_cast<float>(kTwoPi * 0.71 / sr);
@@ -130,6 +131,7 @@ public:
             curSizeScale = targetSize;
             curDampNorm  = targetDamp;
             curModNorm   = targetMod;
+            curBassMult  = targetBassMult;
             freezeMix    = targetFreeze ? 1.0f : 0.0f;
             initialized  = true;
         }
@@ -148,6 +150,7 @@ public:
             curDecaySec += decaySmoothCoeff * (targetDecaySec - curDecaySec);
             curDampNorm += dampSmoothCoeff  * (targetDamp     - curDampNorm);
             curModNorm  += modSmoothCoeff   * (targetMod      - curModNorm);
+            curBassMult += bassSmoothCoeff  * (targetBassMult - curBassMult);
 
             // Freeze 15 ms linear ramp
             const float prevFreezeMix = freezeMix;
@@ -267,12 +270,12 @@ public:
             dampStateA = (1.0f - dampAlpha) * a + dampAlpha * dampStateA;
             a = dampStateA * (1.0f - freezeMix) + a * freezeMix;
 
-            // Phase 3 Low-Shelf bass_mult hook (unity when bassMult == 1.0 or frozen)
+            // Dual-band low-shelf bass_mult (unity when bassMult == 1.0 or frozen; strictly < 1.0 stability bound)
             bassLpA = (1.0f - bassShelfAlpha) * a + bassShelfAlpha * bassLpA;
-            if (freezeMix < 0.99f && std::abs(targetBassMult - 1.0f) > 1.0e-3f)
+            if (freezeMix < 0.99f && std::abs(curBassMult - 1.0f) > 1.0e-3f)
             {
-                const float bassTargetG = std::pow(10.0f, -3.0f * halfLoopSec / (curDecaySec * targetBassMult));
-                const float shelfRatio  = std::clamp(bassTargetG / std::max(0.01f, rawG), 0.25f, 1.15f);
+                const float bassTargetG = std::min(0.9970f, std::pow(10.0f, -3.0f * halfLoopSec / (curDecaySec * curBassMult)));
+                const float shelfRatio  = std::clamp(bassTargetG / std::max(0.01f, normalG), 0.15f, 1.35f);
                 const float lowPart = bassLpA;
                 const float hiPart  = a - lowPart;
                 a = hiPart + lowPart * (shelfRatio * (1.0f - freezeMix) + freezeMix);
@@ -302,10 +305,10 @@ public:
             b = dampStateB * (1.0f - freezeMix) + b * freezeMix;
 
             bassLpB = (1.0f - bassShelfAlpha) * b + bassShelfAlpha * bassLpB;
-            if (freezeMix < 0.99f && std::abs(targetBassMult - 1.0f) > 1.0e-3f)
+            if (freezeMix < 0.99f && std::abs(curBassMult - 1.0f) > 1.0e-3f)
             {
-                const float bassTargetG = std::pow(10.0f, -3.0f * halfLoopSec / (curDecaySec * targetBassMult));
-                const float shelfRatio  = std::clamp(bassTargetG / std::max(0.01f, rawG), 0.25f, 1.15f);
+                const float bassTargetG = std::min(0.9970f, std::pow(10.0f, -3.0f * halfLoopSec / (curDecaySec * curBassMult)));
+                const float shelfRatio  = std::clamp(bassTargetG / std::max(0.01f, normalG), 0.15f, 1.35f);
                 const float lowPart = bassLpB;
                 const float hiPart  = b - lowPart;
                 b = hiPart + lowPart * (shelfRatio * (1.0f - freezeMix) + freezeMix);
@@ -464,12 +467,14 @@ private:
     float sizeSmoothCoeff  = 0.001f;
     float dampSmoothCoeff  = 0.001f;
     float modSmoothCoeff   = 0.001f;
+    float bassSmoothCoeff  = 0.001f;
     float maxSizeDeltaPerSample = 0.0001f;
 
     float curDecaySec  = 2.20f;
     float curSizeScale = 1.05f;
     float curDampNorm  = 0.45f;
     float curModNorm   = 0.30f;
+    float curBassMult  = 1.00f;
 
     float freezeRampStep = 0.0014f;
     float freezeMix = 0.0f;

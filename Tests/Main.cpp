@@ -69,9 +69,12 @@ void applyV01Baseline(RedemptionVerbProcessor& proc)
     setParam(proc, kLowCutHzParamId,     20.0f);    // 20 Hz bypass
     setParam(proc, kHighCutHzParamId,    20000.0f); // 20 kHz bypass
     setParam(proc, kDuckingParamId,      0.0f);     // 0%
-    setParam(proc, kColorModeParamId,    0.0f);     // Clean
-    setParam(proc, kFreezeParamId,       0.0f);     // Off
-    setParam(proc, kWidthParamId,        100.0f);   // 100% natural stereo
+    setParam(proc, kColorModeParamId,     0.0f);     // Clean
+    setParam(proc, kFreezeParamId,        0.0f);     // Off
+    setParam(proc, kWidthParamId,         100.0f);   // 100% natural stereo
+    setParam(proc, kBassMultParamId,      1.00f);    // 1.00x unity LF decay
+    setParam(proc, kShimmerAmountParamId, 35.0f);    // 35%
+    setParam(proc, kShimmerPitchParamId,  0.0f);     // +12st
 }
 
 bool writeFloat32Wav(const juce::File& file, double sampleRate, const juce::AudioBuffer<float>& buffer)
@@ -1508,7 +1511,7 @@ int runV02(const juce::File& outDir)
         configureProcessor(proc, false, 48000.0, 256);
         const auto& factory = proc.getPresetManager().getFactoryPresets();
         std::array<bool, 6> modeCovered {};
-        bool allRunOk = (factory.size() == 12);
+        bool allRunOk = (factory.size() >= 12);
         const auto testBurst = makePinkNoiseBuffer(48000.0, 0.30, -18.0, 777u);
         for (int i = 0; i < static_cast<int>(factory.size()); ++i)
         {
@@ -1680,13 +1683,430 @@ int runV02(const juce::File& outDir)
     return writeSummaryAndReturn(outDir, "v0.2", benchmarkAvgBlockUs, checks);
 }
 
+//==============================================================================
+// Stage: v0.3 (Phase 3 Shimmer / Nonlin + bass_mult + 1D Drag EQ + Multi-Scale)
+//==============================================================================
+int runV03(const juce::File& outDir)
+{
+    using namespace redemption::presets;
+    outDir.createDirectory();
+    std::vector<CheckResult> checks;
+    double benchmarkAvgBlockUs = 0.0;
+
+    // -------------------------------------------------------------------------
+    // 1. Full 17-Param APVTS Contract + Legacy v0.1/v0.2 Backward Migration
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor proc;
+        bool allPresent = true;
+        for (const char* id : kV03ParamIds)
+        {
+            if (proc.getAPVTS().getParameter(id) == nullptr || proc.getAPVTS().getRawParameterValue(id) == nullptr)
+                allPresent = false;
+        }
+        auto* bassP  = proc.getAPVTS().getParameter(kBassMultParamId);
+        auto* sAmtP  = proc.getAPVTS().getParameter(kShimmerAmountParamId);
+        auto* sPitP  = dynamic_cast<juce::AudioParameterChoice*>(proc.getAPVTS().getParameter(kShimmerPitchParamId));
+        const bool namesOk = (bassP != nullptr && bassP->getName(64) == juce::String::fromUTF8("低频倍率")
+                           && sAmtP != nullptr && sAmtP->getName(64) == juce::String::fromUTF8("仙气比例")
+                           && sPitP != nullptr && sPitP->getName(64) == juce::String::fromUTF8("仙气音程")
+                           && sPitP->choices.size() == 3);
+        const bool noMixLock = (proc.getAPVTS().getParameter("mix_lock") == nullptr);
+
+        // Mutate new v0.3 params away from default, then load a legacy v0.1 state -> must reset new params to defaults!
+        setParam(proc, kWidthParamId, 40.0f);
+        setParam(proc, kBassMultParamId, 1.75f);
+        setParam(proc, kShimmerAmountParamId, 90.0f);
+        setParam(proc, kShimmerPitchParamId, 2.0f);
+
+        const std::string legacyV01 = R"({
+            "schemaVersion": 1,
+            "plugin": "RedemptionVerb",
+            "version": "0.1.0",
+            "currentPresetName": "贴耳主唱",
+            "mixLock": false,
+            "activeAbSlot": 0,
+            "params": {
+                "mode": 0.0, "mix": 24.0, "pre_delay_ms": 28.0, "pre_delay_sync": 0.0,
+                "decay_sec": 2.10, "size": 55.0, "damping": 42.0, "mod_depth": 28.0,
+                "low_cut_hz": 160.0, "high_cut_hz": 9500.0, "ducking": 35.0, "color_mode": 1.0, "freeze": 0.0
+            }
+        })";
+        proc.setStateInformation(legacyV01.data(), static_cast<int>(legacyV01.size()));
+        const bool migratedOk = (std::abs(getParam(proc, kWidthParamId) - 100.0f) < 1e-3f)
+                             && (std::abs(getParam(proc, kBassMultParamId) - 1.00f) < 1e-3f)
+                             && (std::abs(getParam(proc, kShimmerAmountParamId) - 35.0f) < 1e-3f)
+                             && (std::abs(getParam(proc, kShimmerPitchParamId) - 0.0f) < 1e-3f);
+
+        const bool ok = allPresent && namesOk && noMixLock && migratedOk;
+        checks.push_back({
+            "v03_apvts_17_params_and_legacy_migration", ok, ok ? 17.0 : 0.0,
+            "all 17 pure DSP params + v0.1 state defaults new params",
+            "allPresent=" + std::to_string(allPresent) + ", namesOk=" + std::to_string(namesOk)
+                + ", migratedOk=" + std::to_string(migratedOk)
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Shimmer: 440 Hz (+12st / +7st / Dual) Export + 10s Extreme Stability + Freeze
+    // -------------------------------------------------------------------------
+    {
+        const double sr = 48000.0;
+        const float ampM18 = static_cast<float>(std::pow(10.0, -18.0 / 20.0));
+        // 1.0 s 440 Hz tone + 3.5 s silence = 4.5 s total (Python analyzes t = 1.0..4.0 s window)
+        juce::AudioBuffer<float> tone440(2, static_cast<int>(sr * 4.5));
+        tone440.clear();
+        const int toneN = static_cast<int>(sr * 1.0);
+        for (int i = 0; i < toneN; ++i)
+        {
+            const float env = (i < 240) ? (static_cast<float>(i) / 240.0f)
+                            : ((i > toneN - 240) ? (static_cast<float>(toneN - i) / 240.0f) : 1.0f);
+            const float s = ampM18 * env * static_cast<float>(std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / sr));
+            tone440.setSample(0, i, s);
+            tone440.setSample(1, i, s);
+        }
+
+        bool wavOk = true;
+        bool anyNan = false;
+        const std::array<std::pair<int, const char*>, 3> pitchRuns {{
+            { 0, "v03_shimmer_440_oct.wav"   },
+            { 1, "v03_shimmer_440_fifth.wav" },
+            { 2, "v03_shimmer_440_dual.wav"  }
+        }};
+        for (const auto& [pIdx, fname] : pitchRuns)
+        {
+            RedemptionVerbProcessor proc;
+            configureProcessor(proc, false, sr, 256);
+            applyV01Baseline(proc);
+            setParam(proc, kModeParamId, 6.0f); // Shimmer
+            setParam(proc, kDecaySecParamId, 3.0f);
+            setParam(proc, kDampingParamId, 30.0f);
+            setParam(proc, kShimmerAmountParamId, 50.0f);
+            setParam(proc, kShimmerPitchParamId, static_cast<float>(pIdx));
+            const auto out = runThroughProcessor(proc, tone440, false, 256);
+            const auto st = inspectBuffer(out);
+            anyNan = anyNan || st.hasNanOrInf;
+            wavOk = wavOk && (st.rmsLinear > 1e-4) && writeFloat32Wav(outDir.getChildFile(fname), sr, out);
+        }
+
+        // Extreme stability: shimmer_amount = 100%, decay_sec = 20.0 s, 10.0 s continuous -12 dBFS pink noise
+        RedemptionVerbProcessor procExt;
+        configureProcessor(procExt, false, sr, 256);
+        applyV01Baseline(procExt);
+        setParam(procExt, kModeParamId, 6.0f);
+        setParam(procExt, kDecaySecParamId, 20.0f);
+        setParam(procExt, kDampingParamId, 0.0f);
+        setParam(procExt, kShimmerAmountParamId, 100.0f);
+        setParam(procExt, kShimmerPitchParamId, 0.0f);
+
+        const auto extremePink = makePinkNoiseBuffer(sr, 10.0, -12.0, 202603u);
+        const auto extOut = runThroughProcessor(procExt, extremePink, false, 256);
+        const auto extSt  = inspectBuffer(extOut);
+        wavOk = wavOk && writeFloat32Wav(outDir.getChildFile("v03_shimmer_extreme_10s.wav"), sr, extOut);
+
+        // Compare RMS of seconds 2..5 vs seconds 7..10 to prove non-divergence
+        auto segRmsDb = [&](const juce::AudioBuffer<float>& b, double t0, double t1) {
+            const int i0 = static_cast<int>(sr * t0);
+            const int i1 = std::min(b.getNumSamples(), static_cast<int>(sr * t1));
+            double sq = 0.0;
+            for (int i = i0; i < i1; ++i)
+                sq += 0.5 * (static_cast<double>(b.getSample(0, i)) * b.getSample(0, i)
+                           + static_cast<double>(b.getSample(1, i)) * b.getSample(1, i));
+            return 10.0 * std::log10(std::max(sq / std::max(1, i1 - i0), 1e-18));
+        };
+        const double rmsEarly = segRmsDb(extOut, 2.0, 5.0);
+        const double rmsLate  = segRmsDb(extOut, 7.0, 10.0);
+        const bool extStable  = (! extSt.hasNanOrInf) && (extSt.maxAbsValue <= 2.0001) && (rmsLate - rmsEarly < 4.5);
+
+        // Shimmer Freeze 5s stability (verifies Freeze disables pitch-shifter injection so pad doesn't escalate)
+        RedemptionVerbProcessor procFrz;
+        configureProcessor(procFrz, false, sr, 256);
+        applyV01Baseline(procFrz);
+        setParam(procFrz, kModeParamId, 6.0f);
+        setParam(procFrz, kDecaySecParamId, 4.0f);
+        setParam(procFrz, kShimmerAmountParamId, 60.0f);
+        const auto excite = makePinkNoiseBuffer(sr, 0.5, -18.0, 7777u);
+        runThroughProcessor(procFrz, excite, false, 256);
+        setParam(procFrz, kFreezeParamId, 1.0f);
+        juce::AudioBuffer<float> sil6(2, static_cast<int>(sr * 6.0));
+        sil6.clear();
+        const auto frzOut = runThroughProcessor(procFrz, sil6, false, 256);
+        std::array<double, 5> secDb {};
+        for (int s = 0; s < 5; ++s)
+            secDb[static_cast<size_t>(s)] = segRmsDb(frzOut, 0.5 + s, 1.5 + s);
+        const double frzDev = std::max(*std::max_element(secDb.begin(), secDb.end()) - secDb[0],
+                                       secDb[0] - *std::min_element(secDb.begin(), secDb.end()));
+        const bool frzOk = (! inspectBuffer(frzOut).hasNanOrInf) && (frzDev <= 1.5) && (secDb[0] > -50.0);
+
+        // Also export baseline -18 dBFS pink noise for Shimmer loudness check
+        {
+            RedemptionVerbProcessor pPink;
+            configureProcessor(pPink, false, sr, 256);
+            applyV01Baseline(pPink);
+            setParam(pPink, kModeParamId, 6.0f);
+            setParam(pPink, kShimmerAmountParamId, 35.0f);
+            const auto pink = makePinkNoiseBuffer(sr, 3.0, -18.0, 202602u);
+            wavOk = wavOk && writeFloat32Wav(outDir.getChildFile("v03_pink_shimmer.wav"), sr,
+                                             runThroughProcessor(pPink, pink, false, 256));
+        }
+
+        const bool ok = wavOk && (! anyNan) && extStable && frzOk;
+        checks.push_back({
+            "v03_shimmer_exports_extreme_10s_and_freeze", ok, extSt.maxAbsValue,
+            "10s @ 100%/20s bounded <= +6 dBFS, Freeze 5s drift <= +/-1.5 dB",
+            "extPeak=" + std::to_string(extSt.maxAbsValue) + ", earlyDb=" + std::to_string(rmsEarly)
+                + ", lateDb=" + std::to_string(rmsLate) + ", frzDev=" + std::to_string(frzDev) + "dB"
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Nonlin: 0.40 s Gate Plateau IR Export + Freeze Auto-Disable + Pink Check
+    // -------------------------------------------------------------------------
+    {
+        const double sr = 48000.0;
+        RedemptionVerbProcessor proc;
+        configureProcessor(proc, false, sr, 256);
+        applyV01Baseline(proc);
+        setParam(proc, kModeParamId, 7.0f); // Nonlin
+        setParam(proc, kDecaySecParamId, redemption::dsp::computeDecaySecForNonlinGate(0.40f));
+        setParam(proc, kDampingParamId, 35.0f);
+        // Attempt to turn freeze ON in Nonlin -> engine must ignore & auto-reset APVTS freeze!
+        setParam(proc, kFreezeParamId, 1.0f);
+
+        const auto imp = makeImpulseBuffer(sr, 1.2, 64);
+        const auto irOut = runThroughProcessor(proc, imp, false, 256);
+        proc.pollPendingHostSync();
+        const bool freezeAutoCleared = (getParam(proc, kFreezeParamId) < 0.5f);
+        const auto st = inspectBuffer(irOut);
+        bool wavOk = writeFloat32Wav(outDir.getChildFile("v03_nonlin_ir_040.wav"), sr, irOut);
+
+        // Pink noise export for loudness calibration check
+        {
+            RedemptionVerbProcessor pPink;
+            configureProcessor(pPink, false, sr, 256);
+            applyV01Baseline(pPink);
+            setParam(pPink, kModeParamId, 7.0f);
+            setParam(pPink, kDecaySecParamId, redemption::dsp::computeDecaySecForNonlinGate(0.40f));
+            const auto pink = makePinkNoiseBuffer(sr, 3.0, -18.0, 202602u);
+            wavOk = wavOk && writeFloat32Wav(outDir.getChildFile("v03_pink_nonlin.wav"), sr,
+                                             runThroughProcessor(pPink, pink, false, 256));
+        }
+
+        const bool ok = wavOk && (! st.hasNanOrInf) && (st.rmsLinear > 1e-4) && freezeAutoCleared;
+        checks.push_back({
+            "v03_nonlin_ir_040_and_freeze_disable", ok, freezeAutoCleared ? 1.0 : 0.0,
+            "finite 0.40s gate IR & freeze auto-cleared in Nonlin",
+            "freezeAutoCleared=" + std::to_string(freezeAutoCleared) + ", rms=" + std::to_string(st.rmsLinear)
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Bass Mult (0.35x vs 1.80x on Hall @ 2.0s) + Extreme 2.0x / 20s Stability
+    // -------------------------------------------------------------------------
+    {
+        const double sr = 48000.0;
+        const auto imp6 = makeImpulseBuffer(sr, 6.5, 64);
+        bool wavOk = true;
+        bool anyNan = false;
+
+        for (const auto& [bm, fname] : std::array<std::pair<float, const char*>, 2> {{
+                 { 0.35f, "v03_bass_hall_035.wav" },
+                 { 1.80f, "v03_bass_hall_180.wav" }
+             }})
+        {
+            RedemptionVerbProcessor proc;
+            configureProcessor(proc, false, sr, 256);
+            applyV01Baseline(proc);
+            setParam(proc, kModeParamId, 3.0f); // Hall
+            setParam(proc, kDecaySecParamId, 2.0f);
+            setParam(proc, kBassMultParamId, bm);
+            const auto out = runThroughProcessor(proc, imp6, false, 256);
+            anyNan = anyNan || inspectBuffer(out).hasNanOrInf;
+            wavOk = wavOk && writeFloat32Wav(outDir.getChildFile(fname), sr, out);
+        }
+
+        // Verify extreme bass_mult = 2.0x @ decay = 20.0 s on BOTH Plate & Hall never self-oscillates
+        bool extremeLfSafe = true;
+        for (float mIdx : { 0.0f, 3.0f })
+        {
+            RedemptionVerbProcessor proc;
+            configureProcessor(proc, false, sr, 256);
+            applyV01Baseline(proc);
+            setParam(proc, kModeParamId, mIdx);
+            setParam(proc, kDecaySecParamId, 20.0f);
+            setParam(proc, kDampingParamId, 100.0f);
+            setParam(proc, kBassMultParamId, 2.00f);
+            const auto pink = makePinkNoiseBuffer(sr, 4.0, -18.0, 5555u);
+            const auto out = runThroughProcessor(proc, pink, false, 256);
+            const auto st  = inspectBuffer(out);
+            if (st.hasNanOrInf || st.maxAbsValue > 1.8)
+                extremeLfSafe = false;
+        }
+
+        const bool ok = wavOk && (! anyNan) && extremeLfSafe;
+        checks.push_back({
+            "v03_bass_mult_exports_and_lf_stability", ok, extremeLfSafe ? 1.0 : 0.0,
+            "0.35x & 1.80x Hall IR exported + 2.0x/20s zero LF runaway",
+            "wavOk=" + std::to_string(wavOk) + ", extremeLfSafe=" + std::to_string(extremeLfSafe)
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. 1D Horizontal Drag EQ Across All 6 Zoom Scales (85%..200%) + Context UI
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor uiProc;
+        configureProcessor(uiProc, false, 48000.0, 256);
+        uiProc.loadFactoryPreset(15); // 高八度铺底 (Shimmer)
+        uiProc.setEditorVisible(true);
+        const auto uiAudio = makePinkNoiseBuffer(48000.0, 0.25, -14.0, 888u);
+        runThroughProcessor(uiProc, uiAudio, false, 256);
+
+        bool allScalesEqOk = true;
+        bool contextOk = false;
+        double worstLowErr = 0.0;
+
+        std::unique_ptr<juce::AudioProcessorEditor> rawEd(uiProc.createEditor());
+        if (auto* ed = dynamic_cast<RedemptionVerbEditor*>(rawEd.get()))
+        {
+            for (float s : redemption::ui::kSupportedUiScales)
+            {
+                ed->applyUiScale(s, false);
+                setParam(uiProc, kLowCutHzParamId, 140.0f);
+                setParam(uiProc, kHighCutHzParamId, 9500.0f);
+                const bool dragLo = ed->simulateEqHorizontalDragForTest(true,  300.0f,  48.0f);
+                const bool dragHi = ed->simulateEqHorizontalDragForTest(false, 4500.0f, -55.0f);
+                const double loHz = getParam(uiProc, kLowCutHzParamId);
+                const double hiHz = getParam(uiProc, kHighCutHzParamId);
+                worstLowErr = std::max(worstLowErr, std::abs(loHz - 300.0));
+                if (! dragLo || ! dragHi || std::abs(loHz - 300.0) > 10.0 || std::abs(hiHz - 4500.0) > 180.0)
+                    allScalesEqOk = false;
+            }
+
+            // Snapshot 1: Shimmer mode at 125% (restore preset 15)
+            uiProc.loadFactoryPreset(15);
+            ed->applyUiScale(1.25f, false);
+            const bool shimmerFreezeEnabled = ed->isFreezeControlEnabledForTest();
+            {
+                juce::Image snap(juce::Image::ARGB, ed->getWidth(), ed->getHeight(), true, juce::SoftwareImageType());
+                juce::Graphics g(snap);
+                ed->paintEntireComponent(g, true);
+                if (auto strm = outDir.getChildFile("ui_preview_v03_shimmer.png").createOutputStream())
+                {
+                    strm->setPosition(0); strm->truncate();
+                    juce::PNGImageFormat().writeImageToStream(snap, *strm);
+                }
+            }
+
+            // Snapshot 2: Nonlin mode at 125% (load preset 7: 80s 军鼓) -> Freeze & BassMult MUST disable!
+            uiProc.loadFactoryPreset(7);
+            ed->applyUiScale(1.25f, false);
+            // Trigger one sync via resized/applyUiScale; also check visibility & disabled state
+            // Force sync by calling setVisible + applyUiScale (syncUiFromProcessorState called via preset/timer)
+            // Note: loadFactoryPreset updated processor; sync editor state explicitly via a quick preset re-sync:
+            std::unique_ptr<juce::AudioProcessorEditor> rawEdNonlin(uiProc.createEditor());
+            if (auto* edN = dynamic_cast<RedemptionVerbEditor*>(rawEdNonlin.get()))
+            {
+                edN->applyUiScale(1.25f, false);
+                contextOk = shimmerFreezeEnabled
+                         && (! edN->isFreezeControlEnabledForTest())
+                         && (! edN->isBassMultControlEnabledForTest());
+
+                juce::Image snapN(juce::Image::ARGB, edN->getWidth(), edN->getHeight(), true, juce::SoftwareImageType());
+                juce::Graphics gN(snapN);
+                edN->paintEntireComponent(gN, true);
+                if (auto strm = outDir.getChildFile("ui_preview_v03_nonlin.png").createOutputStream())
+                {
+                    strm->setPosition(0); strm->truncate();
+                    juce::PNGImageFormat().writeImageToStream(snapN, *strm);
+                }
+            }
+        }
+
+        const bool ok = allScalesEqOk && contextOk;
+        checks.push_back({
+            "v03_1d_drag_eq_all_6_scales_and_context_ui", ok, worstLowErr,
+            "1D EQ drag accurate across 85%~200%, Nonlin disables freeze/bass_mult",
+            "allScalesEqOk=" + std::to_string(allScalesEqOk) + ", contextOk=" + std::to_string(contextOk)
+                + ", worstLowErrHz=" + std::to_string(worstLowErr)
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. 18 Factory Presets Covering All 8 Modes (0..7) Batch Verification
+    // -------------------------------------------------------------------------
+    {
+        RedemptionVerbProcessor proc;
+        configureProcessor(proc, false, 48000.0, 256);
+        const auto& factory = proc.getPresetManager().getFactoryPresets();
+        std::array<bool, 8> covered {};
+        bool batchOk = (factory.size() == 18);
+        const auto burst = makePinkNoiseBuffer(48000.0, 0.30, -18.0, 1234u);
+        for (int i = 0; i < static_cast<int>(factory.size()); ++i)
+        {
+            if (! proc.loadFactoryPreset(i))
+                batchOk = false;
+            const int m = factory[static_cast<size_t>(i)].getModeIndex();
+            if (m >= 0 && m < 8)
+                covered[static_cast<size_t>(m)] = true;
+            const auto out = runThroughProcessor(proc, burst, false, 256);
+            const auto st = inspectBuffer(out);
+            if (st.hasNanOrInf || st.rmsLinear < 1e-4)
+                batchOk = false;
+        }
+        bool all8 = true;
+        for (bool b : covered) all8 = all8 && b;
+
+        const bool ok = batchOk && all8;
+        checks.push_back({
+            "v03_18_presets_all_8_modes_batch", ok, static_cast<double>(factory.size()),
+            "18 factory presets covering all 8 modes (0..7) with zero NaN",
+            "count=" + std::to_string(factory.size()) + ", all8Covered=" + std::to_string(all8)
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Single-Core Release CPU Budget (< 240 us at 48 kHz / 256 samples, Shimmer & Nonlin)
+    // -------------------------------------------------------------------------
+    {
+        const auto srcBlock = makePinkNoiseBuffer(48000.0, 256.0 / 48000.0, -18.0, 999u);
+        auto benchPreset = [&](int presetIndex) -> double {
+            RedemptionVerbProcessor proc;
+            configureProcessor(proc, false, 48000.0, 256);
+            proc.loadFactoryPreset(presetIndex);
+            proc.setEditorVisible(false);
+            juce::AudioBuffer<float> work(2, 256);
+            juce::MidiBuffer midi;
+            for (int i = 0; i < 100; ++i) { work.copyFrom(0, 0, srcBlock, 0, 0, 256); work.copyFrom(1, 0, srcBlock, 1, 0, 256); proc.processBlock(work, midi); }
+            constexpr int kIters = 1000;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i) { work.copyFrom(0, 0, srcBlock, 0, 0, 256); work.copyFrom(1, 0, srcBlock, 1, 0, 256); proc.processBlock(work, midi); }
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(kIters);
+        };
+
+        const double shimmerUs = benchPreset(15); // 高八度铺底 (Shimmer full chain)
+        const double nonlinUs  = benchPreset(7);  // 80s 军鼓 (Nonlin full chain)
+        benchmarkAvgBlockUs    = std::max(shimmerUs, nonlinUs);
+
+        const bool ok = (shimmerUs < 240.0) && (nonlinUs < 240.0);
+        checks.push_back({
+            "v03_cpu_single_core_48k_256_shimmer_nonlin", ok, benchmarkAvgBlockUs,
+            "< 240.0 us/block (4.5% RT budget for Shimmer & Nonlin)",
+            "shimmer_us=" + std::to_string(shimmerUs) + ", nonlin_us=" + std::to_string(nonlinUs)
+        });
+    }
+
+    return writeSummaryAndReturn(outDir, "v0.3", benchmarkAvgBlockUs, checks);
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
 
-    std::string stage = "v0.2";
+    std::string stage = "v0.3";
     std::string outDirStr = "build/qa_out";
 
     for (int i = 1; i < argc; ++i)
@@ -1706,8 +2126,10 @@ int main(int argc, char* argv[])
         return runV01(outDir);
     if (stage == "v0.2")
         return runV02(outDir);
+    if (stage == "v0.3")
+        return runV03(outDir);
 
     std::cerr << "[ERROR] Stage '" << stage
-              << "' is not implemented yet. Currently built at v0.2; run with --stage phase0, v0.1, or v0.2.\n";
+              << "' is not implemented yet. Currently built at v0.3; run with --stage phase0, v0.1, v0.2, or v0.3.\n";
     return 2;
 }

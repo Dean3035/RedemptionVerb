@@ -122,9 +122,15 @@ public:
                 pendingMode = targetMode;
         }
 
-        // Rising-edge latch for freeze after a mode switch
+        // Rising-edge latch for freeze after a mode switch, AND auto-clear freeze in Nonlin mode
         EngineParams effectiveParams = incomingParams;
-        if (freezeRisingEdgeLatch)
+        if (activeMode == static_cast<int>(ReverbMode::Nonlin))
+        {
+            if (incomingParams.freeze)
+                pendingFreezeReset.store(true, std::memory_order_relaxed);
+            effectiveParams.freeze = false;
+        }
+        else if (freezeRisingEdgeLatch)
         {
             if (! incomingParams.freeze)
                 freezeRisingEdgeLatch = false;

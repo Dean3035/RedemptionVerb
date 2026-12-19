@@ -25,14 +25,39 @@ enum class ReverbMode : int
     Nonlin    = 7
 };
 
-// In v0.2 slots 0..5 (Plate + 5 FDN spaces) are active; v0.3 slots 6..7 safely fall back to 0.
-inline constexpr int kMaxEnabledModeIndex = 5;
+// In v0.3 all 8 modes (Plate + 5 FDN + Shimmer + Nonlin) are enabled.
+inline constexpr int kMaxEnabledModeIndex = 7;
 
 [[nodiscard]] inline int resolveSafeModeIndex(int rawIndex, int maxEnabledIndex = kMaxEnabledModeIndex) noexcept
 {
     if (rawIndex < 0 || rawIndex >= kTotalModeSlots || rawIndex > maxEnabledIndex)
         return static_cast<int>(ReverbMode::Plate);
     return rawIndex;
+}
+
+// Deterministic mapping between APVTS decay_sec (0.20..20.0 s, skew centre 2.50 s)
+// and Nonlin gate duration (0.10..1.20 s) shared identically by DSP and UI.
+[[nodiscard]] inline float computeNonlinGateSeconds(float decaySec) noexcept
+{
+    constexpr float kMinDecay = 0.20f;
+    constexpr float kMaxDecay = 20.0f;
+    constexpr float kSkew     = 0.3220015058f; // ln(0.5) / ln((2.50 - 0.20) / (20.0 - 0.20))
+
+    const float clamped = decaySec < kMinDecay ? kMinDecay : (decaySec > kMaxDecay ? kMaxDecay : decaySec);
+    const float prop    = (clamped - kMinDecay) / (kMaxDecay - kMinDecay);
+    const float norm    = std::pow(prop, kSkew);
+    return 0.10f + 1.10f * norm;
+}
+
+[[nodiscard]] inline float computeDecaySecForNonlinGate(float gateSec) noexcept
+{
+    constexpr float kMinDecay = 0.20f;
+    constexpr float kMaxDecay = 20.0f;
+    constexpr float kInvSkew  = 1.0f / 0.3220015058f;
+
+    const float norm = (gateSec - 0.10f) / 1.10f;
+    const float u    = norm < 0.0f ? 0.0f : (norm > 1.0f ? 1.0f : norm);
+    return kMinDecay + (kMaxDecay - kMinDecay) * std::pow(u, kInvSkew);
 }
 
 // Piecewise +6 dBFS soft limiter:
