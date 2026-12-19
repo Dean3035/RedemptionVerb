@@ -7,28 +7,10 @@ namespace
 constexpr int kActiveTimerHz = 30;
 constexpr int kHiddenPollHz  = 4;
 
-struct SyncDivision
-{
-    const char* label;
-    double beatsAtQuarter; // 0.0 means free ms
-};
-
-constexpr std::array<SyncDivision, 9> kSyncDivisions {{
-    { "自由",   0.0     },
-    { "1/64",   0.0625  },
-    { "1/32",   0.125   },
-    { "1/16",   0.25    },
-    { "1/16D",  0.375   },
-    { "1/8T",   0.33333 },
-    { "1/8",    0.5     },
-    { "1/8D",   0.75    },
-    { "1/4",    1.0     }
-}};
-
 float freqToNormX(float freqHz) noexcept
 {
     const float clamped = juce::jlimit(20.0f, 20000.0f, freqHz);
-    return std::log10(clamped / 20.0f) / 3.0f; // log10(20000/20) = 3.0
+    return std::log10(clamped / 20.0f) / 3.0f;
 }
 
 float normXToFreq(float normX) noexcept
@@ -39,10 +21,12 @@ float normXToFreq(float normX) noexcept
 // 12 dB/oct (2nd-order Butterworth) combined HPF + LPF magnitude in dB
 float eqFilterResponseDb(float freqHz, float lowCutHz, float highCutHz) noexcept
 {
-    const float rHp = lowCutHz / juce::jmax(freqHz, 1.0f);
-    const float rLp = freqHz / juce::jmax(highCutHz, 1.0f);
-    const float hpMag2 = 1.0f / (1.0f + rHp * rHp * rHp * rHp);
-    const float lpMag2 = 1.0f / (1.0f + rLp * rLp * rLp * rLp);
+    const float hpMag2 = (lowCutHz <= 20.5f)
+        ? 1.0f
+        : (1.0f / (1.0f + std::pow(lowCutHz / juce::jmax(freqHz, 1.0f), 4.0f)));
+    const float lpMag2 = (highCutHz >= 19950.0f)
+        ? 1.0f
+        : (1.0f / (1.0f + std::pow(freqHz / juce::jmax(highCutHz, 1.0f), 4.0f)));
     return 10.0f * std::log10(juce::jmax(hpMag2 * lpMag2, 1.0e-7f));
 }
 
@@ -75,6 +59,7 @@ RedemptionVerbEditor::RedemptionVerbEditor(RedemptionVerbProcessor& processor)
     const auto savedSettings = redemption::ui::UiSettings::loadFromFile();
     applyUiScale(savedSettings.uiScale, false);
     layoutCanvas();
+    syncUiFromProcessorState();
 
     syncEditorVisibility();
 }
@@ -83,28 +68,42 @@ RedemptionVerbEditor::~RedemptionVerbEditor()
 {
     stopTimer();
     processorRef.setEditorVisible(false);
-    modeAttachment.reset();
+
+    decayAtt.reset();
+    preDelayAtt.reset();
+    sizeAtt.reset();
+    dampingAtt.reset();
+    duckingAtt.reset();
+    mixAtt.reset();
+    lowCutAtt.reset();
+    highCutAtt.reset();
+    modDepthAtt.reset();
+    freezeAtt.reset();
+
     setLookAndFeel(nullptr);
 }
 
 void RedemptionVerbEditor::setupControls()
 {
     using namespace redemption::ui;
+    using namespace redemption::presets;
 
+    auto& apvts = processorRef.getAPVTS();
     auto enterHint = [this](const juce::String& txt) { setHoverHint(txt); };
     auto exitHint  = [this]() { clearHoverHint(); };
 
-    // --- Top HUD: Mode ComboBox bound directly to APVTS `mode` (8 fixed slots) ---
-    const auto modeNames = redemption::presets::getModeSlotDisplayNames();
-    for (int i = 0; i < modeNames.size(); ++i)
-        modeCombo.addItem(modeNames[i], i + 1);
+    // --- Top HUD: Mode selector (v0.1 UI exposes slot 0 板式 while APVTS keeps 8 fixed slots) ---
+    modeCombo.addItem(juce::String::fromUTF8("板式 Plate"), 1);
+    modeCombo.setSelectedId(1, juce::dontSendNotification);
     modeCombo.setColour(juce::ComboBox::arrowColourId, colours::cyberYellow);
-    modeCombo.setTooltip(juce::String::fromUTF8("切换混响空间核心（底层已固定 8 枚举槽位）"));
+    modeCombo.onChange = [this]()
+    {
+        if (auto* p = processorRef.getAPVTS().getParameter(kModeParamId))
+            p->setValueNotifyingHost(0.0f);
+    };
     contentCanvas.addAndMakeVisible(modeCombo);
-    modeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        processorRef.getAPVTS(), redemption::presets::kModeParamId, modeCombo);
 
-    // --- Top HUD: 3-way Color Mode segmented pills ---
+    // --- Top HUD: 3-way Color Mode segmented pills (LIVE bound to APVTS color_mode) ---
     const std::array<const char*, 3> colorLabels { "清澈", "温暖", "复古" };
     for (size_t i = 0; i < colorButtons.size(); ++i)
     {
@@ -115,25 +114,33 @@ void RedemptionVerbEditor::setupControls()
         btn.setColour(juce::TextButton::buttonColourId, colours::bgControl);
         btn.setColour(juce::TextButton::buttonOnColourId, colours::cyberYellow);
         btn.setColour(juce::TextButton::textColourOffId, colours::textSecondary);
-        btn.setToggleState(i == 1, juce::dontSendNotification); // default: 温暖
         btn.onClick = [this, i]()
         {
+            if (auto* p = processorRef.getAPVTS().getParameter(kColorModeParamId))
+                p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(i)));
+
             const std::array<const char*, 3> tips {
-                "质感染色 · 清澈现代：全通透明直出，高频通透干净（Phase 1 接入 DSP）。",
-                "质感染色 · 温暖模拟：轻度偶次谐波软饱和 + 10 kHz 温和滚降（Phase 1 接入 DSP）。",
-                "质感染色 · 复古颗粒：7.5 kHz 抗混叠 + 80s 时钟质感，绝无尾音沙砾（Phase 1 接入 DSP）。"
+                "质感染色 · 清澈现代：全通透明直出，高频通透干净。",
+                "质感染色 · 温暖模拟：轻度偶次谐波软饱和 + 10 kHz 温和滚降。",
+                "质感染色 · 复古颗粒：7.2 kHz 抗混叠 + 80s 时钟质感 + TPDF 抖动，绝无尾音沙砾。"
             };
             setHoverHint(juce::String::fromUTF8(tips[i]));
-            contentCanvas.repaint();
         };
         contentCanvas.addAndMakeVisible(btn);
     }
 
-    // --- Top HUD: A/B & Mix Lock pills ---
-    auto styleTogglePill = [&](juce::TextButton& b, const char* text, juce::Colour onCol, int radioId)
+    // --- Top HUD: Preset Selector Button (6 Chinese factory presets + User .rvpreset Save/Delete) ---
+    presetButton.setColour(juce::TextButton::buttonColourId, colours::bgControl);
+    presetButton.setColour(juce::TextButton::buttonOnColourId, colours::cyberYellow);
+    presetButton.setColour(juce::TextButton::textColourOffId, colours::textPrimary);
+    presetButton.onClick = [this]() { openPresetMenu(); };
+    contentCanvas.addAndMakeVisible(presetButton);
+
+    // --- Top HUD: A/B Compare, A->B Copy, & Non-Automated Mix Lock ---
+    auto stylePill = [&](juce::TextButton& b, const char* text, juce::Colour onCol, bool toggle, int radioId)
     {
         b.setButtonText(juce::String::fromUTF8(text));
-        b.setClickingTogglesState(true);
+        b.setClickingTogglesState(toggle);
         if (radioId > 0)
             b.setRadioGroupId(radioId);
         b.setColour(juce::TextButton::buttonColourId, colours::bgControl);
@@ -142,28 +149,47 @@ void RedemptionVerbEditor::setupControls()
         contentCanvas.addAndMakeVisible(b);
     };
 
-    styleTogglePill(slotAButton, "A", colours::neonCyan, 1002);
-    styleTogglePill(slotBButton, "B", colours::neonCyan, 1002);
-    slotAButton.setToggleState(true, juce::dontSendNotification);
-    slotAButton.onClick = [this]() { setHoverHint(juce::String::fromUTF8("A/B 对比槽 A：一键盲听对比两套混响参数（Phase 1 接入状态快照）。")); };
-    slotBButton.onClick = [this]() { setHoverHint(juce::String::fromUTF8("A/B 对比槽 B：切换 A/B 允许对比不同干湿比（Phase 1 接入状态快照）。")); };
+    stylePill(slotAButton, "A", colours::neonCyan, true, 1002);
+    stylePill(slotBButton, "B", colours::neonCyan, true, 1002);
+    slotAButton.onClick = [this]()
+    {
+        processorRef.selectAbSlot(0);
+        syncUiFromProcessorState();
+        setHoverHint(juce::String::fromUTF8("已切换至对比槽 A（切换 A/B 允许对比不同干湿比）。"));
+    };
+    slotBButton.onClick = [this]()
+    {
+        processorRef.selectAbSlot(1);
+        syncUiFromProcessorState();
+        setHoverHint(juce::String::fromUTF8("已切换至对比槽 B（切换 A/B 允许对比不同干湿比）。"));
+    };
 
-    styleTogglePill(mixLockButton, "锁干湿", colours::cyberYellow, 0);
+    stylePill(abCopyButton, "A->B", colours::neonCyan, false, 0);
+    abCopyButton.onClick = [this]()
+    {
+        processorRef.copyActiveAbToOther();
+        setHoverHint(processorRef.getActiveAbSlot() == 0
+                         ? juce::String::fromUTF8("已将槽位 A 的全部参数复制至槽位 B。")
+                         : juce::String::fromUTF8("已将槽位 B 的全部参数复制至槽位 A。"));
+    };
+
+    stylePill(mixLockButton, "锁干湿", colours::cyberYellow, true, 0);
     mixLockButton.onClick = [this]()
     {
-        setHoverHint(mixLockButton.getToggleState()
-                         ? juce::String::fromUTF8("干湿比已锁定：切换预设时保持当前干湿比不变（发送轨设为 100% 必开）。")
+        processorRef.setMixLock(mixLockButton.getToggleState());
+        setHoverHint(processorRef.isMixLock()
+                         ? juce::String::fromUTF8("干湿比已锁定：切换预设时保持当前干湿比不变（发送轨 100% 必开）。")
                          : juce::String::fromUTF8("干湿比未锁定：切换预设时会随预设更新干湿比。"));
     };
 
-    // --- Top HUD: Discrete Zoom Selector Button (85% .. 200%, persisted in ui_settings.json) ---
+    // --- Top HUD: Discrete Zoom Selector (85% .. 200%) ---
     zoomButton.setColour(juce::TextButton::buttonColourId, colours::bgControl);
     zoomButton.setColour(juce::TextButton::buttonOnColourId, colours::neonCyan);
     zoomButton.setColour(juce::TextButton::textColourOffId, colours::neonCyan);
     zoomButton.onClick = [this]() { openZoomMenu(); };
     contentCanvas.addAndMakeVisible(zoomButton);
 
-    // --- Bottom Deck: Upper Row (6 Core Large Rotary Knobs) ---
+    // --- Bottom Deck: Upper Row (6 Core Large Rotary Knobs — ALL LIVE APVTS) ---
     auto refreshViz = [this](double) { contentCanvas.repaint(); };
 
     decayKnob = std::make_unique<CyberKnobTile>(
@@ -174,25 +200,24 @@ void RedemptionVerbEditor::setupControls()
     decayKnob->setHoverCallbacks(enterHint, exitHint);
     decayKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*decayKnob);
+    decayAtt = std::make_unique<SliderAttachment>(apvts, kDecaySecParamId, decayKnob->getSlider());
+    decayKnob->getSlider().setDoubleClickReturnValue(true, 2.20);
 
     preDelayKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("预延迟"),
-        juce::String::fromUTF8("预延迟：让干声先出来几十毫秒再出混响，人声咬字更贴耳不糊；点击下方按钮可同步宿主 BPM。"),
+        juce::String::fromUTF8("预延迟：让干声先出来几十毫秒再出混响，人声咬字更贴耳不糊；点击下方按钮可同步 Ableton BPM。"),
         colours::cyberYellow, 0.0, 250.0, 20.0, 60.0,
         [](double v) { return juce::String(static_cast<int>(std::lround(v))) + " ms"; });
     preDelayKnob->setHoverCallbacks(enterHint, exitHint);
     preDelayKnob->setValueChangedCallback([this](double)
     {
-        if (preDelaySyncIndex != 0)
-        {
-            preDelaySyncIndex = 0;
-            updatePreDelayDisplay();
-        }
+        updatePreDelayDisplay();
         contentCanvas.repaint();
     });
     contentCanvas.addAndMakeVisible(*preDelayKnob);
+    preDelayAtt = std::make_unique<SliderAttachment>(apvts, kPreDelayMsParamId, preDelayKnob->getSlider());
+    preDelayKnob->getSlider().setDoubleClickReturnValue(true, 20.0);
 
-    syncPillButton.setButtonText(juce::String::fromUTF8("同步: 自由 ▾"));
     syncPillButton.setColour(juce::TextButton::buttonColourId, colours::bgCavity);
     syncPillButton.setColour(juce::TextButton::buttonOnColourId, colours::neonCyan);
     syncPillButton.setColour(juce::TextButton::textColourOffId, colours::neonCyan);
@@ -201,12 +226,14 @@ void RedemptionVerbEditor::setupControls()
 
     sizeKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("空间大小"),
-        juce::String::fromUTF8("空间大小 (0.5x ~ 1.5x)：改变空间物理尺寸与反射密度，同时自动补偿反馈维持 RT60 标尺。"),
+        juce::String::fromUTF8("空间大小 (0.5x ~ 1.5x)：改变板式空间尺寸与密度，同时自动补偿反馈维持 RT60 标尺。"),
         colours::cyberYellow, 0.0, 100.0, 55.0, 50.0,
         [](double v) { return juce::String(static_cast<int>(std::lround(v))) + "%"; });
     sizeKnob->setHoverCallbacks(enterHint, exitHint);
     sizeKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*sizeKnob);
+    sizeAtt = std::make_unique<SliderAttachment>(apvts, kSizeParamId, sizeKnob->getSlider());
+    sizeKnob->getSlider().setDoubleClickReturnValue(true, 55.0);
 
     dampingKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("高频阻尼"),
@@ -216,15 +243,19 @@ void RedemptionVerbEditor::setupControls()
     dampingKnob->setHoverCallbacks(enterHint, exitHint);
     dampingKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*dampingKnob);
+    dampingAtt = std::make_unique<SliderAttachment>(apvts, kDampingParamId, dampingKnob->getSlider());
+    dampingKnob->getSlider().setDoubleClickReturnValue(true, 45.0);
 
     duckingKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("智能闪避"),
-        juce::String::fromUTF8("智能闪避 (最高 -18 dB)：人声发声时自动压低混响，唱完停顿瞬间丝滑浮出；对应右侧猩红 GR 条。"),
+        juce::String::fromUTF8("智能闪避 (最高 -18 dB)：人声发声时自动压低混响，停顿瞬间 80 ms 丝滑浮出；对应右侧猩红 GR 条。"),
         colours::cyberCrimson, 0.0, 100.0, 0.0, 50.0,
         [](double v) { return juce::String(static_cast<int>(std::lround(v))) + "%"; });
     duckingKnob->setHoverCallbacks(enterHint, exitHint);
     duckingKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*duckingKnob);
+    duckingAtt = std::make_unique<SliderAttachment>(apvts, kDuckingParamId, duckingKnob->getSlider());
+    duckingKnob->getSlider().setDoubleClickReturnValue(true, 0.0);
 
     mixKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("干湿比"),
@@ -234,73 +265,111 @@ void RedemptionVerbEditor::setupControls()
     mixKnob->setHoverCallbacks(enterHint, exitHint);
     mixKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*mixKnob);
+    mixAtt = std::make_unique<SliderAttachment>(apvts, kMixParamId, mixKnob->getSlider());
+    mixKnob->getSlider().setDoubleClickReturnValue(true, 25.0);
 
-    // --- Bottom Deck: Lower Row (5 Aux/EQ Knobs + Right Independent Freeze Button) ---
+    // --- Bottom Deck: Lower Row (3 Live v0.1 EQ/Mod Knobs + 2 Disabled Upcoming Slots + Live Freeze) ---
     lowCutKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("低切"),
-        juce::String::fromUTF8("输入低切 (12 dB/oct)：切掉混响低频轰隆声，保持主唱和鼓组低频干净（联动上方 EQ 曲线）。"),
+        juce::String::fromUTF8("输入低切 (12 dB/oct SVF)：切掉混响低频轰隆声，保持主唱和鼓组低频干净。"),
         colours::neonCyan, 20.0, 1000.0, 140.0, 180.0,
         [](double v) { return formatHz(v); });
     lowCutKnob->setHoverCallbacks(enterHint, exitHint);
     lowCutKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*lowCutKnob);
+    lowCutAtt = std::make_unique<SliderAttachment>(apvts, kLowCutHzParamId, lowCutKnob->getSlider());
+    lowCutKnob->getSlider().setDoubleClickReturnValue(true, 140.0);
 
     highCutKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("高切"),
-        juce::String::fromUTF8("输入高切 (12 dB/oct)：削弱混响齿音与高频毛刺（联动上方 EQ 曲线）。"),
+        juce::String::fromUTF8("输入高切 (12 dB/oct SVF)：削弱混响齿音与高频毛刺。"),
         colours::neonCyan, 1500.0, 20000.0, 9500.0, 6000.0,
         [](double v) { return formatHz(v); });
     highCutKnob->setHoverCallbacks(enterHint, exitHint);
     highCutKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*highCutKnob);
+    highCutAtt = std::make_unique<SliderAttachment>(apvts, kHighCutHzParamId, highCutKnob->getSlider());
+    highCutKnob->getSlider().setDoubleClickReturnValue(true, 9500.0);
 
     modDepthKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("调制深度"),
-        juce::String::fromUTF8("调制深度：轻微晃动内部延迟线消除金属共振声，拉高可获得复古合唱氛围。"),
+        juce::String::fromUTF8("调制深度：轻微正交晃动板式延迟线消除金属共振声，拉高可获得复古合唱氛围。"),
         colours::neonCyan, 0.0, 100.0, 30.0, 50.0,
         [](double v) { return juce::String(static_cast<int>(std::lround(v))) + "%"; });
     modDepthKnob->setHoverCallbacks(enterHint, exitHint);
     modDepthKnob->setValueChangedCallback(refreshViz);
     contentCanvas.addAndMakeVisible(*modDepthKnob);
+    modDepthAtt = std::make_unique<SliderAttachment>(apvts, kModDepthParamId, modDepthKnob->getSlider());
+    modDepthKnob->getSlider().setDoubleClickReturnValue(true, 30.0);
 
+    // Upcoming v0.2 / v0.3 slots clearly dimmed & disabled in v0.1 (no fake knobs)
     widthKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("立体声宽度"),
-        juce::String::fromUTF8("立体声宽度 (v0.2 上线)：0% 严格单声道，100% 自然声场，150% 宽广立体声展开。"),
+        juce::String::fromUTF8("立体声宽度（Phase 2 / v0.2 随多空间 FDN 引擎一起上线，当前固定 100% 自然立体声）。"),
         colours::neonCyan, 0.0, 150.0, 100.0, 75.0,
         [](double v) { return juce::String(static_cast<int>(std::lround(v))) + "%"; },
         "v0.2");
     widthKnob->setHoverCallbacks(enterHint, exitHint);
-    widthKnob->setValueChangedCallback(refreshViz);
+    widthKnob->getSlider().setEnabled(false);
     contentCanvas.addAndMakeVisible(*widthKnob);
 
     bassMultKnob = std::make_unique<CyberKnobTile>(
         juce::String::fromUTF8("低频倍率"),
-        juce::String::fromUTF8("低频倍率 / 上下文扩展槽 (v0.3 上线)：独立调节低频尾音衰减倍数；Shimmer 模式切换为仙气控制。"),
+        juce::String::fromUTF8("低频倍率 / 上下文扩展槽（Phase 3 / v0.3 随 Shimmer / Nonlin 一起点亮）。"),
         colours::neonCyan, 0.25, 2.00, 1.00, 1.00,
         [](double v) { return juce::String(v, 2) + "x"; },
         "v0.3");
     bassMultKnob->setHoverCallbacks(enterHint, exitHint);
-    bassMultKnob->setValueChangedCallback(refreshViz);
+    bassMultKnob->getSlider().setEnabled(false);
     contentCanvas.addAndMakeVisible(*bassMultKnob);
 
-    freezeButton.setButtonText(juce::String::fromUTF8("一键冻结\nFREEZE"));
+    // Live APVTS Freeze button
     freezeButton.setClickingTogglesState(true);
     freezeButton.setColour(juce::TextButton::buttonColourId, colours::bgControl);
     freezeButton.setColour(juce::TextButton::buttonOnColourId, colours::cyberCrimson);
     freezeButton.setColour(juce::TextButton::textColourOffId, colours::cyberYellow);
     freezeButton.onClick = [this]()
     {
-        freezeButton.setButtonText(freezeButton.getToggleState()
-                                       ? juce::String::fromUTF8("冻结锁定\nFREEZE ON")
-                                       : juce::String::fromUTF8("一键冻结\nFREEZE"));
+        updateFreezeButtonLabel();
         setHoverHint(freezeButton.getToggleState()
-                         ? juce::String::fromUTF8("一键冻结已激活：将当前混响尾音无限定格成氛围 Pad（Phase 1 接入无漂移引擎冻结）。")
-                         : juce::String::fromUTF8("一键冻结已关闭：恢复正常衰减包络。"));
+                         ? juce::String::fromUTF8("一键冻结已激活：15 ms 无漂移定格当前混响尾音成氛围 Pad。")
+                         : juce::String::fromUTF8("一键冻结已关闭：恢复正常衰减。"));
         contentCanvas.repaint();
     };
     contentCanvas.addAndMakeVisible(freezeButton);
+    freezeAtt = std::make_unique<ButtonAttachment>(apvts, kFreezeParamId, freezeButton);
+    updateFreezeButtonLabel();
+}
+
+void RedemptionVerbEditor::syncUiFromProcessorState()
+{
+    // Sync color mode radio pills from APVTS
+    if (const auto* raw = processorRef.getAPVTS().getRawParameterValue(redemption::presets::kColorModeParamId))
+    {
+        const int idx = juce::jlimit(0, 2, static_cast<int>(std::lround(raw->load(std::memory_order_relaxed))));
+        for (size_t i = 0; i < colorButtons.size(); ++i)
+            colorButtons[i].setToggleState(static_cast<int>(i) == idx, juce::dontSendNotification);
+    }
+
+    // Sync Preset button text
+    presetButton.setButtonText(processorRef.getCurrentPresetName() + juce::String::fromUTF8(" ▾"));
+
+    // Sync A/B & Mix Lock
+    const int ab = processorRef.getActiveAbSlot();
+    slotAButton.setToggleState(ab == 0, juce::dontSendNotification);
+    slotBButton.setToggleState(ab == 1, juce::dontSendNotification);
+    abCopyButton.setButtonText(ab == 0 ? "A->B" : "B->A");
+    mixLockButton.setToggleState(processorRef.isMixLock(), juce::dontSendNotification);
 
     updatePreDelayDisplay();
+    updateFreezeButtonLabel();
+}
+
+void RedemptionVerbEditor::updateFreezeButtonLabel()
+{
+    freezeButton.setButtonText(freezeButton.getToggleState()
+                                   ? juce::String::fromUTF8("冻结锁定\nFREEZE ON")
+                                   : juce::String::fromUTF8("一键冻结\nFREEZE"));
 }
 
 void RedemptionVerbEditor::openZoomMenu()
@@ -338,16 +407,22 @@ void RedemptionVerbEditor::openSyncMenu()
     juce::PopupMenu menu;
     menu.setLookAndFeel(&cyberLnf);
 
-    for (size_t i = 0; i < kSyncDivisions.size(); ++i)
+    const auto syncNames = redemption::presets::getPreDelaySyncDisplayNames();
+    const double bpm = processorRef.getHostBpm();
+    int curIdx = 0;
+    if (const auto* raw = processorRef.getAPVTS().getRawParameterValue(redemption::presets::kPreDelaySyncParamId))
+        curIdx = juce::jlimit(0, syncNames.size() - 1, static_cast<int>(std::lround(raw->load(std::memory_order_relaxed))));
+
+    for (int i = 0; i < syncNames.size(); ++i)
     {
-        const bool isCurrent = (static_cast<int>(i) == preDelaySyncIndex);
-        juce::String label = juce::String::fromUTF8(kSyncDivisions[i].label);
-        if (kSyncDivisions[i].beatsAtQuarter > 0.0)
+        juce::String label = syncNames[i];
+        if (i > 0)
         {
-            const int ms120 = static_cast<int>(std::lround(kSyncDivisions[i].beatsAtQuarter * 500.0));
-            label += "   (" + juce::String(ms120) + " ms @ 120 BPM)";
+            const double ms = redemption::dsp::DualTapPreDelay::computeTargetMs(0.0f, i, bpm);
+            label += "   (" + juce::String(static_cast<int>(std::lround(ms))) + " ms @ "
+                   + juce::String(static_cast<int>(std::lround(bpm))) + " BPM)";
         }
-        menu.addItem(static_cast<int>(i + 1), label, true, isCurrent);
+        menu.addItem(i + 1, label, true, i == curIdx);
     }
 
     auto options = juce::PopupMenu::Options().withTargetComponent(&syncPillButton);
@@ -355,32 +430,224 @@ void RedemptionVerbEditor::openSyncMenu()
     {
         if (safeThis == nullptr || choice <= 0)
             return;
-        const int idx = choice - 1;
-        if (idx >= 0 && idx < static_cast<int>(kSyncDivisions.size()))
+        if (auto* p = safeThis->processorRef.getAPVTS().getParameter(redemption::presets::kPreDelaySyncParamId))
+            p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(choice - 1)));
+        safeThis->updatePreDelayDisplay();
+        safeThis->contentCanvas.repaint();
+    });
+}
+
+void RedemptionVerbEditor::openPresetMenu()
+{
+    using namespace redemption::presets;
+
+    juce::PopupMenu menu;
+    menu.setLookAndFeel(&cyberLnf);
+
+    const auto allPresets = processorRef.getPresetManager().listAllPresets();
+    const auto curName    = processorRef.getCurrentPresetName();
+
+    // Two-dimensional lookup without duplicating data:
+    // Item IDs [1..N] come from Use-Case SubMenus; [1001..1000+N] come from Space-Mode SubMenus.
+    constexpr int kModeBrowseOffset = 1000;
+
+    menu.addSectionHeader(juce::String::fromUTF8("按用途场景浏览（每条附带空间类型与时长）"));
+
+    const auto categoryOrder = PresetManager::getUseCaseCategoryOrder();
+    for (const auto& cat : categoryOrder)
+    {
+        juce::PopupMenu sub;
+        sub.setLookAndFeel(&cyberLnf);
+        int countInCat = 0;
+
+        for (size_t i = 0; i < allPresets.size(); ++i)
         {
-            safeThis->preDelaySyncIndex = idx;
-            safeThis->updatePreDelayDisplay();
+            if (allPresets[i].isFactory && allPresets[i].category == cat)
+            {
+                sub.addItem(static_cast<int>(i + 1),
+                            formatPresetMenuLabel(allPresets[i]),
+                            true,
+                            allPresets[i].name == curName);
+                ++countInCat;
+            }
+        }
+
+        if (countInCat > 0)
+            menu.addSubMenu(cat + "  (" + juce::String(countInCat) + ")", sub);
+    }
+
+    // User presets submenu
+    {
+        juce::PopupMenu userSub;
+        userSub.setLookAndFeel(&cyberLnf);
+        int userCount = 0;
+        for (size_t i = 0; i < allPresets.size(); ++i)
+        {
+            if (! allPresets[i].isFactory)
+            {
+                userSub.addItem(static_cast<int>(i + 1),
+                                formatPresetMenuLabel(allPresets[i]),
+                                true,
+                                allPresets[i].name == curName);
+                ++userCount;
+            }
+        }
+        if (userCount > 0)
+            menu.addSubMenu(juce::String::fromUTF8("用户预设  (") + juce::String(userCount) + ")", userSub);
+    }
+
+    // Secondary dimension: Browse the exact same preset library by Reverb Space Mode (Plate / Room / Hall...)
+    menu.addSeparator();
+    {
+        juce::PopupMenu bySpaceRoot;
+        bySpaceRoot.setLookAndFeel(&cyberLnf);
+
+        for (int m = 0; m < redemption::dsp::kTotalModeSlots; ++m)
+        {
+            juce::PopupMenu modeSub;
+            modeSub.setLookAndFeel(&cyberLnf);
+            int modeCount = 0;
+
+            for (size_t i = 0; i < allPresets.size(); ++i)
+            {
+                if (allPresets[i].getModeIndex() == m)
+                {
+                    const juce::String label = allPresets[i].name + "   [" + allPresets[i].category + " · "
+                                             + juce::String(allPresets[i].getDecaySec(), 1) + "s]";
+                    modeSub.addItem(kModeBrowseOffset + static_cast<int>(i + 1),
+                                    label,
+                                    true,
+                                    allPresets[i].name == curName);
+                    ++modeCount;
+                }
+            }
+
+            if (modeCount > 0)
+                bySpaceRoot.addSubMenu(getModeBilingualBadge(m) + "  (" + juce::String(modeCount) + ")", modeSub);
+        }
+
+        menu.addSubMenu(juce::String::fromUTF8("按混响空间浏览（Plate / Hall ...）"), bySpaceRoot);
+    }
+
+    menu.addSeparator();
+    constexpr int kSaveId   = 10001;
+    constexpr int kDeleteId = 10002;
+    menu.addItem(kSaveId, juce::String::fromUTF8("保存当前参数为用户预设..."));
+    menu.addItem(kDeleteId, juce::String::fromUTF8("删除当前用户预设"),
+                 processorRef.getCurrentPresetFile().existsAsFile());
+
+    auto options = juce::PopupMenu::Options().withTargetComponent(&presetButton);
+    menu.showMenuAsync(options, [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this), allPresets](int choice)
+    {
+        if (safeThis == nullptr || choice <= 0)
+            return;
+
+        if (choice == kSaveId)
+        {
+            safeThis->promptSaveUserPreset();
+            return;
+        }
+        if (choice == kDeleteId)
+        {
+            if (safeThis->processorRef.deleteCurrentUserPreset())
+            {
+                safeThis->syncUiFromProcessorState();
+                safeThis->setHoverHint(juce::String::fromUTF8("已删除用户预设，名称回退为「自定义」。"));
+            }
+            return;
+        }
+
+        const int rawIdx = (choice > kModeBrowseOffset) ? (choice - kModeBrowseOffset - 1) : (choice - 1);
+        if (rawIdx >= 0 && rawIdx < static_cast<int>(allPresets.size()))
+        {
+            const auto& chosen = allPresets[static_cast<size_t>(rawIdx)];
+            safeThis->processorRef.applyPresetData(chosen, /*respectMixLock=*/true);
+            safeThis->syncUiFromProcessorState();
             safeThis->contentCanvas.repaint();
+
+            juce::String hint = chosen.description.isNotEmpty()
+                ? chosen.description
+                : (juce::String::fromUTF8("已加载预设：") + formatPresetMenuLabel(chosen));
+            if (safeThis->processorRef.isMixLock())
+                hint += juce::String::fromUTF8("（已锁干湿比）");
+            safeThis->setHoverHint(hint);
         }
     });
 }
 
+void RedemptionVerbEditor::promptSaveUserPreset()
+{
+    auto* aw = new juce::AlertWindow(juce::String::fromUTF8("保存用户预设"),
+                                     juce::String::fromUTF8("输入中文或英文预设名（非法文件名字符将自动过滤）："),
+                                     juce::MessageBoxIconType::QuestionIcon);
+    aw->setLookAndFeel(&cyberLnf);
+    aw->addTextEditor("name", processorRef.getCurrentPresetName(), juce::String::fromUTF8("预设名："));
+    aw->addButton(juce::String::fromUTF8("保存"), 1, juce::KeyPress(juce::KeyPress::returnKey));
+    aw->addButton(juce::String::fromUTF8("取消"), 0, juce::KeyPress(juce::KeyPress::escapeKey));
+
+    aw->enterModalState(true, juce::ModalCallbackFunction::create(
+        [safeThis = juce::Component::SafePointer<RedemptionVerbEditor>(this), aw](int res)
+        {
+            const juce::String enteredName = aw->getTextEditorContents("name").trim();
+            aw->setLookAndFeel(nullptr);
+            delete aw;
+
+            if (safeThis == nullptr || res != 1 || enteredName.isEmpty())
+                return;
+
+            const juce::File targetFile = redemption::presets::PresetManager::resolveUserPresetFile(enteredName);
+            auto doSave = [safeThis, enteredName]()
+            {
+                juce::File saved;
+                if (safeThis->processorRef.saveCurrentAsUserPreset(enteredName, saved))
+                {
+                    safeThis->syncUiFromProcessorState();
+                    safeThis->setHoverHint(juce::String::fromUTF8("预设已保存：") + saved.getFileName());
+                }
+            };
+
+            if (targetFile.existsAsFile())
+            {
+                juce::AlertWindow::showOkCancelBox(
+                    juce::MessageBoxIconType::WarningIcon,
+                    juce::String::fromUTF8("覆盖确认"),
+                    juce::String::fromUTF8("同名预设已存在，是否覆盖？\n") + targetFile.getFileName(),
+                    juce::String::fromUTF8("覆盖"),
+                    juce::String::fromUTF8("取消"),
+                    safeThis.getComponent(),
+                    juce::ModalCallbackFunction::create([doSave](int confirm)
+                    {
+                        if (confirm == 1)
+                            doSave();
+                    }));
+            }
+            else
+            {
+                doSave();
+            }
+        }), false);
+}
+
 void RedemptionVerbEditor::updatePreDelayDisplay()
 {
-    const auto& div = kSyncDivisions[static_cast<size_t>(juce::jlimit(0, static_cast<int>(kSyncDivisions.size()) - 1, preDelaySyncIndex))];
-    syncPillButton.setButtonText(juce::String::fromUTF8("同步: ") + juce::String::fromUTF8(div.label) + juce::String::fromUTF8(" ▾"));
-    syncPillButton.setToggleState(preDelaySyncIndex != 0, juce::dontSendNotification);
+    const auto syncNames = redemption::presets::getPreDelaySyncDisplayNames();
+    int syncIdx = 0;
+    if (const auto* raw = processorRef.getAPVTS().getRawParameterValue(redemption::presets::kPreDelaySyncParamId))
+        syncIdx = juce::jlimit(0, syncNames.size() - 1, static_cast<int>(std::lround(raw->load(std::memory_order_relaxed))));
+
+    syncPillButton.setButtonText(juce::String::fromUTF8("同步: ") + syncNames[syncIdx] + juce::String::fromUTF8(" ▾"));
+    syncPillButton.setToggleState(syncIdx != 0, juce::dontSendNotification);
 
     if (preDelayKnob != nullptr)
     {
-        if (preDelaySyncIndex == 0)
+        if (syncIdx == 0)
         {
             preDelayKnob->setCustomValueOverride({});
         }
         else
         {
-            const int ms120 = static_cast<int>(std::lround(div.beatsAtQuarter * 500.0));
-            preDelayKnob->setCustomValueOverride(juce::String::fromUTF8(div.label) + " (" + juce::String(ms120) + "ms)");
+            const double ms = redemption::dsp::DualTapPreDelay::computeTargetMs(0.0f, syncIdx, processorRef.getHostBpm());
+            preDelayKnob->setCustomValueOverride(syncNames[syncIdx] + " (" + juce::String(static_cast<int>(std::lround(ms))) + "ms)");
         }
     }
 }
@@ -460,7 +727,7 @@ void RedemptionVerbEditor::timerCallback()
             lastVisibleState = false;
             startTimerHz(kHiddenPollHz);
         }
-        return; // Zero FFT / zero repaint overhead when hidden
+        return; // Zero FIFO drain / zero FFT / zero repaint when hidden!
     }
 
     if (! lastVisibleState)
@@ -469,24 +736,23 @@ void RedemptionVerbEditor::timerCallback()
         startTimerHz(kActiveTimerHz);
     }
 
-    const float inPeak  = juce::jmax(processorRef.getInputPeakL(),  processorRef.getInputPeakR());
+    // Drain live Dry/Wet Lock-Free FFT FIFO & compute 2048-pt spectrum
+    spectrumAnalyzer.updateFromFifo(processorRef.getSpectrumFifo(), processorRef.getPreparedSampleRate());
+
+    // Sync live meters & host automation updates
     const float outPeak = juce::jmax(processorRef.getOutputPeakL(), processorRef.getOutputPeakR());
-
-    constexpr float decay = 0.84f;
-    displayDryPeak = juce::jmax(inPeak,  displayDryPeak * decay);
-    displayOutPeak = juce::jmax(outPeak, displayOutPeak * decay);
-
+    displayOutPeak = juce::jmax(outPeak, displayOutPeak * 0.84f);
     if (outPeak > 1.0f)
         clipHoldIntensity = 1.0f;
     else
         clipHoldIntensity = juce::jmax(0.0f, clipHoldIntensity - 0.05f);
 
-    // Phase 0 visual preview of SmartDucker GR meter driven by live dry input & ducking knob
-    const float duckAmt = duckingKnob != nullptr ? static_cast<float>(duckingKnob->getValue() / 100.0) : 0.0f;
-    const float dryDb   = 20.0f * std::log10(juce::jmax(displayDryPeak, 1.0e-5f));
-    const float normDry = juce::jlimit(0.0f, 1.0f, (dryDb - (-36.0f)) / 24.0f);
-    const float targetGr = normDry * duckAmt * 18.0f;
-    displayDuckGrDb = displayDuckGrDb * 0.72f + targetGr * 0.28f;
+    const float liveGr = processorRef.getDuckingGrDb();
+    displayDuckGrDb = (liveGr > displayDuckGrDb)
+        ? (displayDuckGrDb * 0.35f + liveGr * 0.65f)
+        : (displayDuckGrDb * 0.78f + liveGr * 0.22f);
+
+    syncUiFromProcessorState();
 
     animPhase += 0.08f;
     if (animPhase > juce::MathConstants<float>::twoPi)
@@ -500,7 +766,6 @@ void RedemptionVerbEditor::resized()
     if (getWidth() <= 0 || getHeight() <= 0)
         return;
 
-    // Scale child ContentCanvas purely via AffineTransform while keeping logical 960 x 560 coordinates
     const float sx = static_cast<float>(getWidth())  / static_cast<float>(redemption::ui::kBaseWidth);
     const float sy = static_cast<float>(getHeight()) / static_cast<float>(redemption::ui::kBaseHeight);
     contentCanvas.setBounds(0, 0, redemption::ui::kBaseWidth, redemption::ui::kBaseHeight);
@@ -531,30 +796,30 @@ void RedemptionVerbEditor::layoutCanvas()
     body.removeFromTop(10);
     deckBounds = body;
 
-    // --- Top HUD Control Placement ---
-    modeCombo.setBounds(218, 13, 138, 28);
+    // --- Top HUD Control Placement (960 px logical width, 14 px symmetric outer margins) ---
+    modeCombo.setBounds(192, 13, 88, 28);
 
-    int cx = 368;
+    int cx = 288;
     for (auto& btn : colorButtons)
     {
-        btn.setBounds(cx, 13, 52, 28);
-        cx += 55;
+        btn.setBounds(cx, 13, 46, 28);
+        cx += 49;
     }
 
-    slotAButton.setBounds(546, 13, 30, 28);
-    slotBButton.setBounds(579, 13, 30, 28);
-    mixLockButton.setBounds(617, 13, 68, 28);
-
+    presetButton.setBounds(440, 13, 208, 28);
+    slotAButton.setBounds(656, 13, 28, 28);
+    slotBButton.setBounds(686, 13, 28, 28);
+    abCopyButton.setBounds(718, 13, 46, 28);
+    mixLockButton.setBounds(770, 13, 64, 28);
     zoomButton.setBounds(842, 13, 104, 28);
 
     // --- Bottom 2-Row Real Interactive Control Deck ---
     auto deckInner = deckBounds.reduced(12, 6);
-    auto topRow = deckInner.removeFromTop(100);
+    auto topRow    = deckInner.removeFromTop(100);
     auto syncStrip = deckInner.removeFromTop(20);
     deckInner.removeFromTop(4);
     auto botRow = deckInner;
 
-    // Upper Row: 6 Core Large Knobs (uniform dial diameters & aligned centers)
     std::array<redemption::ui::CyberKnobTile*, 6> topKnobs {
         decayKnob.get(), preDelayKnob.get(), sizeKnob.get(),
         dampingKnob.get(), duckingKnob.get(), mixKnob.get()
@@ -566,11 +831,10 @@ void RedemptionVerbEditor::layoutCanvas()
         if (topKnobs[static_cast<size_t>(i)] != nullptr)
             topKnobs[static_cast<size_t>(i)]->setBounds(cell.reduced(6, 0));
 
-        if (i == 1) // Sync pill neatly seated in dedicated strip directly below Pre-Delay
+        if (i == 1)
             syncPillButton.setBounds(cell.getCentreX() - 48, syncStrip.getY() + 1, 96, 18);
     }
 
-    // Lower Row: 5 Aux/EQ Knobs + Right Independent Freeze Button
     std::array<redemption::ui::CyberKnobTile*, 5> botKnobs {
         lowCutKnob.get(), highCutKnob.get(), modDepthKnob.get(),
         widthKnob.get(), bassMultKnob.get()
@@ -599,7 +863,6 @@ void RedemptionVerbEditor::paintCanvas(juce::Graphics& g) const
 
     g.fillAll(colours::bgChassis);
 
-    // Subtle cyberpunk scan/dot grid in chassis background
     g.setColour(colours::gridLine.withAlpha(0.28f));
     for (int y = 60; y < kBaseHeight - 30; y += 24)
         g.drawHorizontalLine(y, 0.0f, static_cast<float>(kBaseWidth));
@@ -619,56 +882,36 @@ void RedemptionVerbEditor::drawHeaderBackdrop(juce::Graphics& g, juce::Rectangle
     g.setColour(colours::bgHeader);
     g.fillRect(bounds);
 
-    // Iconic CP2077 top cyber-yellow accent stripe + crimson micro accent
+    // Cyberpunk 2077 top neon accent line
     g.setColour(colours::cyberYellow);
-    g.fillRect(0, 0, 212, 2);
+    g.fillRect(0, 0, 188, 2);
     g.setColour(colours::cyberCrimson);
-    g.fillRect(212, 0, 42, 2);
+    g.fillRect(188, 0, 36, 2);
     g.setColour(colours::neonCyan.withAlpha(0.55f));
-    g.fillRect(254, 0, bounds.getWidth() - 254, 1);
+    g.fillRect(224, 0, bounds.getWidth() - 224, 1);
 
     g.setColour(colours::borderSubtle);
     g.drawHorizontalLine(bounds.getBottom() - 1, 0.0f, static_cast<float>(bounds.getRight()));
 
-    // Iconic Cyberpunk 2077 Yellow Brand Tag Block
-    auto brandTag = juce::Rectangle<float>(14.0f, 10.0f, 102.0f, 34.0f);
-    auto tagPath = makeChamferedRect(brandTag, 8.0f, 8.0f);
+    // Iconic CP2077 Yellow Brand Tag
+    auto brandTag = juce::Rectangle<float>(14.0f, 10.0f, 96.0f, 34.0f);
+    auto tagPath  = makeChamferedRect(brandTag, 8.0f, 8.0f);
     g.setColour(colours::cyberYellow);
     g.fillPath(tagPath);
 
-    // Crimson left micro-notch on yellow tag
     g.setColour(colours::cyberCrimson);
     g.fillRect(14.0f, 10.0f, 4.0f, 18.0f);
 
     g.setColour(colours::textOnYellow);
-    g.setFont(makeChineseFont(19.0f, true));
+    g.setFont(makeChineseFont(18.0f, true));
     g.drawText(juce::String::fromUTF8("救赎混响"), brandTag.toNearestInt().withTrimmedLeft(5), juce::Justification::centred, false);
 
-    // Subtitle next to brand tag
     g.setColour(colours::textPrimary);
-    g.setFont(makeChineseFont(10.5f, true));
-    g.drawText("REDEMPTION", 122, 12, 88, 15, juce::Justification::centredLeft, false);
+    g.setFont(makeChineseFont(10.0f, true));
+    g.drawText("REDEMPTION", 114, 12, 74, 15, juce::Justification::centredLeft, false);
     g.setColour(colours::neonCyan);
-    g.setFont(makeChineseFont(10.0f, false));
-    g.drawText(juce::String("VERB // v") + REDEMPTION_VERB_VERSION_STRING, 122, 27, 88, 15, juce::Justification::centredLeft, false);
-
-    // Status pill between Mix Lock and Zoom button
-    const int reqIdx = processorRef.getRequestedModeIndex();
-    const int actIdx = processorRef.getActiveResolvedModeIndex();
-    const bool fellBack = (reqIdx != actIdx);
-
-    auto statusRect = juce::Rectangle<float>(696.0f, 13.0f, 136.0f, 28.0f);
-    auto stPath = makeChamferedRect(statusRect, 6.0f, 6.0f);
-    g.setColour(fellBack ? colours::cyberCrimsonLo : colours::bgCavity);
-    g.fillPath(stPath);
-    g.setColour(fellBack ? colours::cyberCrimson : colours::borderSubtle);
-    g.strokePath(stPath, juce::PathStrokeType(1.0f));
-
-    g.setColour(fellBack ? colours::cyberCrimson : colours::textSecondary);
-    g.setFont(makeChineseFont(10.5f, true));
-    g.drawText(fellBack ? juce::String::fromUTF8("槽位安全回落: 板式")
-                        : juce::String::fromUTF8("PHASE 0 · 透明直通"),
-               statusRect.toNearestInt(), juce::Justification::centred, true);
+    g.setFont(makeChineseFont(9.5f, false));
+    g.drawText(juce::String("VERB v") + REDEMPTION_VERB_VERSION_STRING, 114, 27, 74, 15, juce::Justification::centredLeft, false);
 }
 
 void RedemptionVerbEditor::drawEqSpectrumZone(juce::Graphics& g, juce::Rectangle<int> bounds) const
@@ -686,10 +929,9 @@ void RedemptionVerbEditor::drawEqSpectrumZone(juce::Graphics& g, juce::Rectangle
     auto inner = bounds.reduced(10, 8);
     auto topBar = inner.removeFromTop(20);
 
-    // Section Title + Legend
     g.setColour(colours::cyberYellow);
     g.setFont(makeChineseFont(12.0f, true));
-    g.drawText(juce::String::fromUTF8("频域主视窗 // EQ 滤波与干湿频谱"), topBar.removeFromLeft(230), juce::Justification::centredLeft, false);
+    g.drawText(juce::String::fromUTF8("频域主视窗 // 实时干湿 FFT 与 EQ 滤波"), topBar.removeFromLeft(248), juce::Justification::centredLeft, false);
 
     g.setFont(makeChineseFont(10.5f, false));
     g.setColour(colours::neonCyan);
@@ -697,30 +939,28 @@ void RedemptionVerbEditor::drawEqSpectrumZone(juce::Graphics& g, juce::Rectangle
     g.setColour(colours::cyberYellow);
     g.drawText(juce::String::fromUTF8("■ 湿声 WET"), topBar.removeFromLeft(76), juce::Justification::centredLeft, false);
     g.setColour(colours::textPrimary);
-    g.drawText(juce::String::fromUTF8("— 12dB/oct 高低切"), topBar.removeFromLeft(108), juce::Justification::centredLeft, false);
-    g.setColour(colours::textMuted);
-    g.drawText(juce::String::fromUTF8("实时 FFT 于 Phase 1 接入"), topBar, juce::Justification::centredRight, true);
+    g.drawText(juce::String::fromUTF8("— 12dB/oct 高低切"), topBar.removeFromLeft(110), juce::Justification::centredLeft, false);
+    g.setColour(colours::signalGreen);
+    g.drawText(juce::String::fromUTF8("● 2048-FFT 实时"), topBar, juce::Justification::centredRight, true);
 
     inner.removeFromTop(4);
     auto plot = inner.withTrimmedLeft(28).withTrimmedBottom(18).withTrimmedRight(6);
     auto plotF = plot.toFloat();
 
-    // Recessed EQ display cavity
     g.setColour(colours::bgCavity);
     g.fillRect(plotF);
     g.setColour(colours::borderSubtle);
     g.drawRect(plotF, 1.0f);
 
-    // Horizontal dB Grid (-48 .. +6 dB range, 0 dB line clearly marked)
     constexpr float dbTop = 6.0f;
-    constexpr float dbBot = -54.0f;
+    constexpr float dbBot = -66.0f;
     auto dbToY = [&](float db) -> float
     {
         const float norm = (db - dbBot) / (dbTop - dbBot);
         return plotF.getBottom() - juce::jlimit(0.0f, 1.0f, norm) * plotF.getHeight();
     };
 
-    const std::array<int, 5> dbMarks { 0, -12, -24, -36, -48 };
+    const std::array<int, 6> dbMarks { 0, -12, -24, -36, -48, -60 };
     g.setFont(makeChineseFont(9.5f, false));
     for (int db : dbMarks)
     {
@@ -731,7 +971,6 @@ void RedemptionVerbEditor::drawEqSpectrumZone(juce::Graphics& g, juce::Rectangle
         g.drawText(juce::String(db), inner.getX(), static_cast<int>(y) - 6, 24, 12, juce::Justification::centredRight, false);
     }
 
-    // Logarithmic Hz Grid
     const std::array<std::pair<float, const char*>, 10> hzMarks {{
         { 20.0f, "20" }, { 50.0f, "50" }, { 100.0f, "100" }, { 200.0f, "200" }, { 500.0f, "500" },
         { 1000.0f, "1k" }, { 2000.0f, "2k" }, { 5000.0f, "5k" }, { 10000.0f, "10k" }, { 20000.0f, "20k" }
@@ -745,91 +984,92 @@ void RedemptionVerbEditor::drawEqSpectrumZone(juce::Graphics& g, juce::Rectangle
         g.drawText(label, static_cast<int>(x) - 16, plot.getBottom() + 2, 32, 14, juce::Justification::centred, false);
     }
 
-    // Current interactive knob values driving live EQ & spectrum visualization
     const float lowCutHz  = lowCutKnob  != nullptr ? static_cast<float>(lowCutKnob->getValue())  : 140.0f;
     const float highCutHz = highCutKnob != nullptr ? static_cast<float>(highCutKnob->getValue()) : 9500.0f;
-    const float dampNorm  = dampingKnob != nullptr ? static_cast<float>(dampingKnob->getValue() / 100.0) : 0.45f;
-    const float mixNorm   = mixKnob     != nullptr ? static_cast<float>(mixKnob->getValue() / 100.0) : 0.25f;
-
-    // Live-reactive schematic Dry/Wet spectrum preview (scales cleanly with incoming audio level!)
-    const float liveBoostDb = (displayDryPeak > 1.0e-4f)
-        ? juce::jlimit(-22.0f, 4.0f, 20.0f * std::log10(displayDryPeak) + 6.0f)
-        : -22.0f;
 
     juce::Graphics::ScopedSaveState clipState(g);
     g.reduceClipRegion(plot);
 
-    juce::Path drySpecPath, wetSpecPath, eqCurvePath, eqShadePath;
-    constexpr int kSteps = 160;
-    const float y0Db = dbToY(0.0f);
+    // 1. REAL LIVE 2048-pt FFT Dry & Wet Dual Spectrum
+    const auto& dryBins = spectrumAnalyzer.getDryDb();
+    const auto& wetBins = spectrumAnalyzer.getWetDb();
+    juce::Path dryFill, dryStroke, wetFill, wetStroke;
+    constexpr int nBins = LiveSpectrumAnalyzer::kDisplayPts;
 
-    for (int i = 0; i <= kSteps; ++i)
+    for (int i = 0; i < nBins; ++i)
     {
-        const float normX = static_cast<float>(i) / static_cast<float>(kSteps);
+        const float normX = static_cast<float>(i) / static_cast<float>(nBins - 1);
         const float px    = plotF.getX() + normX * plotF.getWidth();
-        const float freq  = normXToFreq(normX);
-
-        // Smooth pink-like vocal energy profile reacting to live incoming signal
-        const float pinkTilt = -4.2f * std::log2(juce::jmax(freq, 20.0f) / 100.0f);
-        const float ripple = 2.2f * std::sin(normX * 14.0f + animPhase * 0.8f)
-                           + 1.4f * std::cos(normX * 29.0f - animPhase * 1.1f);
-        const float dryDb = juce::jlimit(dbBot, -4.0f, liveBoostDb - 10.0f + pinkTilt + ripple);
-
-        const float eqDb = eqFilterResponseDb(freq, lowCutHz, highCutHz);
-        const float dampRoll = (freq > 1200.0f) ? (-dampNorm * 10.0f * std::log2(freq / 1200.0f)) : 0.0f;
-        const float wetDb = juce::jlimit(dbBot, -4.0f, dryDb + eqDb + dampRoll - (1.0f - mixNorm) * 8.0f);
-
-        const float pyDry = dbToY(dryDb);
-        const float pyWet = dbToY(wetDb);
-        const float pyEq  = dbToY(eqDb);
+        const float pyDry = dbToY(dryBins[static_cast<size_t>(i)]);
+        const float pyWet = dbToY(wetBins[static_cast<size_t>(i)]);
 
         if (i == 0)
         {
-            drySpecPath.startNewSubPath(px, plotF.getBottom());
-            drySpecPath.lineTo(px, pyDry);
-            wetSpecPath.startNewSubPath(px, plotF.getBottom());
-            wetSpecPath.lineTo(px, pyWet);
+            dryFill.startNewSubPath(px, plotF.getBottom());
+            dryFill.lineTo(px, pyDry);
+            dryStroke.startNewSubPath(px, pyDry);
+
+            wetFill.startNewSubPath(px, plotF.getBottom());
+            wetFill.lineTo(px, pyWet);
+            wetStroke.startNewSubPath(px, pyWet);
+        }
+        else
+        {
+            dryFill.lineTo(px, pyDry);
+            dryStroke.lineTo(px, pyDry);
+            wetFill.lineTo(px, pyWet);
+            wetStroke.lineTo(px, pyWet);
+        }
+    }
+    dryFill.lineTo(plotF.getRight(), plotF.getBottom());
+    dryFill.closeSubPath();
+    wetFill.lineTo(plotF.getRight(), plotF.getBottom());
+    wetFill.closeSubPath();
+
+    g.setGradientFill(juce::ColourGradient(colours::neonCyan.withAlpha(0.24f), 0.0f, plotF.getY(),
+                                           colours::neonCyan.withAlpha(0.02f), 0.0f, plotF.getBottom(), false));
+    g.fillPath(dryFill);
+    g.setColour(colours::neonCyan.withAlpha(0.85f));
+    g.strokePath(dryStroke, juce::PathStrokeType(1.4f));
+
+    g.setGradientFill(juce::ColourGradient(colours::cyberYellow.withAlpha(0.28f), 0.0f, plotF.getY(),
+                                           colours::cyberYellow.withAlpha(0.03f), 0.0f, plotF.getBottom(), false));
+    g.fillPath(wetFill);
+    g.setColour(colours::cyberYellow.withAlpha(0.92f));
+    g.strokePath(wetStroke, juce::PathStrokeType(1.6f));
+
+    // 2. REAL 12 dB/oct Input Low-Cut + High-Cut SVF Transfer Curve
+    juce::Path eqCurvePath, eqShadePath;
+    constexpr int kEqSteps = 160;
+    const float y0Db = dbToY(0.0f);
+    for (int i = 0; i <= kEqSteps; ++i)
+    {
+        const float normX = static_cast<float>(i) / static_cast<float>(kEqSteps);
+        const float px    = plotF.getX() + normX * plotF.getWidth();
+        const float freq  = normXToFreq(normX);
+        const float pyEq  = dbToY(eqFilterResponseDb(freq, lowCutHz, highCutHz));
+
+        if (i == 0)
+        {
             eqCurvePath.startNewSubPath(px, pyEq);
             eqShadePath.startNewSubPath(px, y0Db);
             eqShadePath.lineTo(px, pyEq);
         }
         else
         {
-            drySpecPath.lineTo(px, pyDry);
-            wetSpecPath.lineTo(px, pyWet);
             eqCurvePath.lineTo(px, pyEq);
             eqShadePath.lineTo(px, pyEq);
         }
     }
-
-    drySpecPath.lineTo(plotF.getRight(), plotF.getBottom());
-    drySpecPath.closeSubPath();
-    wetSpecPath.lineTo(plotF.getRight(), plotF.getBottom());
-    wetSpecPath.closeSubPath();
     eqShadePath.lineTo(plotF.getRight(), y0Db);
     eqShadePath.closeSubPath();
 
-    // 1. Dry Spectrum Fill (Neon Cyan)
-    g.setGradientFill(juce::ColourGradient(colours::neonCyan.withAlpha(0.24f), 0.0f, plotF.getY(),
-                                           colours::neonCyan.withAlpha(0.02f), 0.0f, plotF.getBottom(), false));
-    g.fillPath(drySpecPath);
-    g.setColour(colours::neonCyan.withAlpha(0.75f));
-    g.strokePath(drySpecPath, juce::PathStrokeType(1.3f));
-
-    // 2. Wet Spectrum Fill (Cyber Yellow)
-    g.setGradientFill(juce::ColourGradient(colours::cyberYellow.withAlpha(0.26f), 0.0f, plotF.getY(),
-                                           colours::cyberYellow.withAlpha(0.02f), 0.0f, plotF.getBottom(), false));
-    g.fillPath(wetSpecPath);
-    g.setColour(colours::cyberYellow.withAlpha(0.85f));
-    g.strokePath(wetSpecPath, juce::PathStrokeType(1.5f));
-
-    // 3. EQ Cut Shading + Composite 12 dB/oct Curve (FabFilter Pro-Q style!)
-    g.setColour(colours::cyberCrimson.withAlpha(0.11f));
+    g.setColour(colours::cyberCrimson.withAlpha(0.12f));
     g.fillPath(eqShadePath);
     g.setColour(colours::textPrimary.withAlpha(0.95f));
     g.strokePath(eqCurvePath, juce::PathStrokeType(2.0f));
 
-    // 4. Glowing Low-Cut & High-Cut EQ Filter Nodes
+    // 3. Low-Cut & High-Cut EQ Filter Nodes
     auto drawEqNode = [&](float hz, juce::Colour nodeCol, const juce::String& tag)
     {
         const float nx = plotF.getX() + freqToNormX(hz) * plotF.getWidth();
@@ -847,7 +1087,7 @@ void RedemptionVerbEditor::drawEqSpectrumZone(juce::Graphics& g, juce::Rectangle
 
         const float labelX = juce::jlimit(plotF.getX() + 4.0f, plotF.getRight() - 62.0f, nx - 28.0f);
         auto pill = juce::Rectangle<float>(labelX, plotF.getY() + 4.0f, 58.0f, 16.0f);
-        g.setColour(colours::bgChassis.withAlpha(0.85f));
+        g.setColour(colours::bgChassis.withAlpha(0.88f));
         g.fillRect(pill);
         g.setColour(nodeCol);
         g.drawRect(pill, 0.9f);
@@ -878,9 +1118,13 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
     const bool frozen = freezeButton.getToggleState();
     const float decaySec = decayKnob != nullptr ? static_cast<float>(decayKnob->getValue()) : 2.2f;
     const float dampNorm = dampingKnob != nullptr ? static_cast<float>(dampingKnob->getValue() / 100.0) : 0.45f;
-    const float preDelayMs = (preDelaySyncIndex > 0)
-        ? static_cast<float>(kSyncDivisions[static_cast<size_t>(preDelaySyncIndex)].beatsAtQuarter * 500.0)
-        : (preDelayKnob != nullptr ? static_cast<float>(preDelayKnob->getValue()) : 20.0f);
+
+    int syncIdx = 0;
+    if (const auto* raw = processorRef.getAPVTS().getRawParameterValue(redemption::presets::kPreDelaySyncParamId))
+        syncIdx = juce::jlimit(0, 8, static_cast<int>(std::lround(raw->load(std::memory_order_relaxed))));
+    const float freeMs = preDelayKnob != nullptr ? static_cast<float>(preDelayKnob->getValue()) : 20.0f;
+    const float preDelayMs = static_cast<float>(
+        redemption::dsp::DualTapPreDelay::computeTargetMs(freeMs, syncIdx, processorRef.getHostBpm()));
 
     g.setColour(frozen ? colours::cyberCrimson : colours::textSecondary);
     g.setFont(makeChineseFont(10.0f, frozen));
@@ -901,7 +1145,6 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
     const float maxT = juce::jmax(2.5f, decaySec * 1.15f);
     const float preSec = preDelayMs / 1000.0f;
 
-    // Subtle time grid
     for (int k = 1; k <= 3; ++k)
     {
         const float gx = plotF.getX() + (static_cast<float>(k) / 4.0f) * plotF.getWidth();
@@ -909,7 +1152,6 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
         g.drawVerticalLine(static_cast<int>(std::lround(gx)), plotF.getY(), plotF.getBottom());
     }
 
-    // Pre-delay gap highlight
     const float preFrac = juce::jlimit(0.0f, 0.35f, preSec / maxT);
     const float xStart = plotF.getX() + 6.0f + preFrac * (plotF.getWidth() - 12.0f);
     if (preFrac > 0.005f)
@@ -918,11 +1160,9 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
         g.fillRect(plotF.getX() + 6.0f, plotF.getY() + 2.0f, xStart - (plotF.getX() + 6.0f), plotF.getHeight() - 4.0f);
     }
 
-    // Dry impulse tick at t = 0
     g.setColour(colours::neonCyan);
     g.drawLine(plotF.getX() + 6.0f, plotF.getBottom() - 4.0f, plotF.getX() + 6.0f, plotF.getY() + 10.0f, 2.0f);
 
-    // Main Decay Envelope + Damped High-Frequency Tail
     juce::Path envFill, envLine, hfLine;
     constexpr int kPts = 80;
     const float yTop  = plotF.getY() + 16.0f;
@@ -972,7 +1212,6 @@ void RedemptionVerbEditor::drawTimeEnvelopeZone(juce::Graphics& g, juce::Rectang
         g.strokePath(hfLine, juce::PathStrokeType(1.1f));
     }
 
-    // Bottom seconds axis labels
     g.setColour(colours::textMuted);
     g.setFont(makeChineseFont(9.5f, false));
     g.drawText("0s", plot.getX(), plot.getBottom() + 2, 24, 14, juce::Justification::centredLeft, false);
@@ -993,7 +1232,7 @@ void RedemptionVerbEditor::drawSlimMeterStrip(juce::Graphics& g, juce::Rectangle
 
     auto inner = bounds.reduced(7, 8);
 
-    // 1. Minimal CLIP overload alert LED (top)
+    // 1. Minimal CLIP overload alert LED
     auto clipBox = inner.removeFromTop(20).toFloat();
     const bool clipping = clipHoldIntensity > 0.05f;
     g.setColour(clipping ? colours::cyberCrimson.withAlpha(0.25f + 0.65f * clipHoldIntensity) : colours::bgCavity);
@@ -1006,7 +1245,7 @@ void RedemptionVerbEditor::drawSlimMeterStrip(juce::Graphics& g, juce::Rectangle
 
     inner.removeFromTop(6);
 
-    // 2. Reverb-essential Ducking GR bar (top-down Cyber Crimson attenuation meter)
+    // 2. Live SmartDucker GR attenuation bar (from real DSP atomic)
     g.setColour(colours::cyberCrimson);
     g.setFont(makeChineseFont(10.0f, true));
     g.drawText(juce::String::fromUTF8("闪避 GR"), inner.removeFromTop(14), juce::Justification::centred, false);
@@ -1035,7 +1274,7 @@ void RedemptionVerbEditor::drawSlimMeterStrip(juce::Graphics& g, juce::Rectangle
     g.drawText(displayDuckGrDb > 0.1f ? ("-" + juce::String(displayDuckGrDb, 1) + "dB") : "0.0dB",
                grReadout, juce::Justification::centred, false);
 
-    // 3. Compact Stereo Phase Correlation bar (-1 .. +1, lights up in v0.2)
+    // 3. Stereo Phase Correlation placeholder (activates in v0.2)
     g.setColour(colours::textMuted);
     g.setFont(makeChineseFont(9.0f, false));
     g.drawText(juce::String::fromUTF8("相位 v0.2"), phaseBox.removeFromTop(12), juce::Justification::centred, false);
@@ -1043,13 +1282,12 @@ void RedemptionVerbEditor::drawSlimMeterStrip(juce::Graphics& g, juce::Rectangle
     auto phBar = phaseBox.reduced(2, 2).toFloat();
     g.setColour(colours::bgCavity);
     g.fillRect(phBar);
-    // Center tick at 0 and positive (+1) indicator
-    g.setColour(colours::neonCyan.withAlpha(0.55f));
+    g.setColour(colours::neonCyan.withAlpha(0.35f));
     g.fillRect(phBar.getCentreX(), phBar.getY() + 1.0f, phBar.getWidth() * 0.42f, phBar.getHeight() - 2.0f);
     g.setColour(colours::borderBright);
     g.drawRect(phBar, 0.9f);
 
-    // 4. Tiny editorVisible live telemetry dot
+    // 4. editorVisible live status dot
     const bool vis = processorRef.isEditorVisible();
     g.setColour(vis ? colours::signalGreen : colours::textMuted);
     g.setFont(makeChineseFont(9.0f, true));
@@ -1069,12 +1307,10 @@ void RedemptionVerbEditor::drawControlDeckBackdrop(juce::Graphics& g, juce::Rect
     g.strokePath(path, juce::PathStrokeType(1.0f));
     drawHudCornerBrackets(g, outerF.reduced(1.0f), colours::cyberYellow.withAlpha(0.8f), 9.0f, 1.5f);
 
-    // Crisp horizontal divider separating Upper 6 Core Knobs from Lower Aux/EQ + Freeze Row
     const float dividerY = static_cast<float>(bounds.getY() + 128);
     g.setColour(colours::borderSubtle.withAlpha(0.85f));
     g.drawHorizontalLine(static_cast<int>(dividerY), outerF.getX() + 14.0f, outerF.getRight() - 14.0f);
 
-    // Subtle vertical divider separating lower 5 knobs from independent Freeze zone
     const float freezeSplitX = static_cast<float>(bounds.getRight() - 174);
     g.setColour(colours::cyberCrimson.withAlpha(0.35f));
     g.drawVerticalLine(static_cast<int>(freezeSplitX), dividerY + 8.0f, outerF.getBottom() - 10.0f);
@@ -1099,19 +1335,22 @@ void RedemptionVerbEditor::drawTooltipFooter(juce::Graphics& g, juce::Rectangle<
 
     inner.removeFromLeft(10);
 
-    // Right-side live audio bus / sample rate / block size readout
     const int inCh = processorRef.getLastInputChannelCount();
     const juce::String busStr = (inCh == 1) ? "MONO->ST" : "ST->ST";
     const int srTenthKhz = static_cast<int>(std::lround(processorRef.getPreparedSampleRate() / 100.0));
-    const juce::String rtInfo = busStr + " | " + juce::String(static_cast<double>(srTenthKhz) / 10.0, 1) + "kHz";
-    auto rtArea = inner.removeFromRight(136);
+    const int bpmInt = static_cast<int>(std::lround(processorRef.getHostBpm()));
+    const juce::String rtInfo = busStr + " | " + juce::String(static_cast<double>(srTenthKhz) / 10.0, 1)
+                              + "kHz | " + juce::String(bpmInt) + "BPM";
+    auto rtArea = inner.removeFromRight(185);
     g.setColour(colours::neonCyan);
-    g.setFont(makeChineseFont(10.5f, true));
+    g.setFont(makeChineseFont(10.0f, true));
     g.drawText(rtInfo, rtArea, juce::Justification::centredRight, false);
 
-    const juce::String textToShow = activeHoverHint.isNotEmpty()
-        ? activeHoverHint
-        : juce::String::fromUTF8("悬停任意旋钮查看大白话混音解释 · Shift+拖动精细微调 · 双击旋钮复位 · 顶栏可一键切换 85%~200% 窗口缩放。");
+    const juce::String defaultDesc = processorRef.getCurrentPresetDescription().isNotEmpty()
+        ? processorRef.getCurrentPresetDescription()
+        : juce::String::fromUTF8("板式 Plate（v0.1）：经典 Jon Dattorro 8 字形板式混响 · 悬停旋钮查看教学 · Shift 精调 / 双击复位。");
+
+    const juce::String textToShow = activeHoverHint.isNotEmpty() ? activeHoverHint : defaultDesc;
 
     g.setColour(activeHoverHint.isNotEmpty() ? colours::textPrimary : colours::textSecondary);
     g.setFont(makeChineseFont(11.5f, false));

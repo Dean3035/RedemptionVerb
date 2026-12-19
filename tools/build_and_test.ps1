@@ -182,9 +182,11 @@ $extraDirs = @(
 )
 $env:PATH = (($extraDirs -join ';') + ';' + $env:PATH)
 
-# 1. CMake Configure (only when needed or explicitly requested)
-$ninjaFile = Join-Path $buildDir "build.ninja"
-if ($Reconfigure -or -not (Test-Path $ninjaFile)) {
+# 1. CMake Configure (when needed, CMakeLists.txt changed, or explicitly requested)
+$ninjaFile   = Join-Path $buildDir "build.ninja"
+$cmakeLists  = Join-Path $projectRoot "CMakeLists.txt"
+$needsConfig = $Reconfigure -or (-not (Test-Path $ninjaFile)) -or ((Get-Item $cmakeLists).LastWriteTime -gt (Get-Item $ninjaFile).LastWriteTime)
+if ($needsConfig) {
     Write-Host ""
     Write-Host "[Step 1/4] Configuring CMake (Ninja / Release)..."
     & $cmakeExe -S $projectRoot -B $buildDir -G Ninja `

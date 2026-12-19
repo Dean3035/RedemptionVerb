@@ -9,22 +9,157 @@ RedemptionVerbProcessor::RedemptionVerbProcessor()
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       apvts(*this, nullptr, "RedemptionVerbParams", createParameterLayout())
 {
-    modeParamAtomic = apvts.getRawParameterValue(redemption::presets::kModeParamId);
-    jassert(modeParamAtomic != nullptr);
+    using namespace redemption::presets;
+
+    modeParam         = apvts.getRawParameterValue(kModeParamId);
+    mixParam          = apvts.getRawParameterValue(kMixParamId);
+    preDelayMsParam   = apvts.getRawParameterValue(kPreDelayMsParamId);
+    preDelaySyncParam = apvts.getRawParameterValue(kPreDelaySyncParamId);
+    decaySecParam     = apvts.getRawParameterValue(kDecaySecParamId);
+    sizeParam         = apvts.getRawParameterValue(kSizeParamId);
+    dampingParam      = apvts.getRawParameterValue(kDampingParamId);
+    modDepthParam     = apvts.getRawParameterValue(kModDepthParamId);
+    lowCutHzParam     = apvts.getRawParameterValue(kLowCutHzParamId);
+    highCutHzParam    = apvts.getRawParameterValue(kHighCutHzParamId);
+    duckingParam      = apvts.getRawParameterValue(kDuckingParamId);
+    colorModeParam    = apvts.getRawParameterValue(kColorModeParamId);
+    freezeParam       = apvts.getRawParameterValue(kFreezeParamId);
+
+    jassert(modeParam && mixParam && preDelayMsParam && preDelaySyncParam
+         && decaySecParam && sizeParam && dampingParam && modDepthParam
+         && lowCutHzParam && highCutHzParam && duckingParam && colorModeParam && freezeParam);
+
+    // Register Plate engine as slot 0 (and safe fallback target for slots 1..7 in v0.1)
+    for (int i = 0; i < redemption::dsp::kTotalModeSlots; ++i)
+        engineSwitcher.registerEngineForMode(i, &plateEngine);
+
+    // Initialize both A/B slots to default parameter values
+    const auto initialParams = captureCurrentParams();
+    abSlots[0] = initialParams;
+    abSlots[1] = initialParams;
+
+    // Processor-side lightweight timer (works even when editor window is closed)
+    // to asynchronously clear APVTS freeze parameter if mode change unfreezes audio thread.
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        startTimerHz(30);
+}
+
+RedemptionVerbProcessor::~RedemptionVerbProcessor()
+{
+    stopTimer();
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout RedemptionVerbProcessor::createParameterLayout()
 {
+    using namespace redemption::presets;
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
 
-    // Fixed 8-slot mode enum pre-registered from Phase 0 for cross-version VST3 automation stability.
-    // v0.1/v0.2/v0.3 additional parameters will be strictly appended after this entry.
+    auto makeSkewedRange = [](float lo, float hi, float mid, float step = 0.0f) {
+        juce::NormalisableRange<float> r(lo, hi, step);
+        r.setSkewForCentre(mid);
+        return r;
+    };
+
+    // #1 mode (fixed 8 enum slots from Phase 0 -> v1.0 for VST3 automation stability)
     layout.add(std::make_unique<juce::AudioParameterChoice>(
-        juce::ParameterID { redemption::presets::kModeParamId, 1 },
+        juce::ParameterID { kModeParamId, 1 },
         juce::String::fromUTF8("空间模式"),
-        redemption::presets::getModeSlotDisplayNames(),
+        getModeSlotDisplayNames(),
         0));
 
+    // #2 mix (0% ~ 100%, default 25%)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kMixParamId, 1 },
+        juce::String::fromUTF8("干湿比"),
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f),
+        25.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // #3 pre_delay_ms (0 ~ 250 ms, default 20 ms)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kPreDelayMsParamId, 1 },
+        juce::String::fromUTF8("预延迟"),
+        makeSkewedRange(0.0f, 250.0f, 60.0f, 0.1f),
+        20.0f,
+        juce::AudioParameterFloatAttributes().withLabel("ms")));
+
+    // #4 pre_delay_sync (9 divisions, default 自由)
+    layout.add(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { kPreDelaySyncParamId, 1 },
+        juce::String::fromUTF8("节拍同步"),
+        getPreDelaySyncDisplayNames(),
+        0));
+
+    // #5 decay_sec (0.20 ~ 20.0 s log, default 2.20 s)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kDecaySecParamId, 1 },
+        juce::String::fromUTF8("衰减时间"),
+        makeSkewedRange(0.20f, 20.0f, 2.50f, 0.01f),
+        2.20f,
+        juce::AudioParameterFloatAttributes().withLabel("s")));
+
+    // #6 size (0% ~ 100% -> 0.50x ~ 1.50x, default 55%)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kSizeParamId, 1 },
+        juce::String::fromUTF8("空间大小"),
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f),
+        55.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // #7 damping (0% ~ 100%, default 45%)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kDampingParamId, 1 },
+        juce::String::fromUTF8("高频阻尼"),
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f),
+        45.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // #8 mod_depth (0% ~ 100%, default 30%)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kModDepthParamId, 1 },
+        juce::String::fromUTF8("调制深度"),
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f),
+        30.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // #9 low_cut_hz (20 ~ 1000 Hz log, default 140 Hz)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kLowCutHzParamId, 1 },
+        juce::String::fromUTF8("低切"),
+        makeSkewedRange(20.0f, 1000.0f, 180.0f, 0.5f),
+        140.0f,
+        juce::AudioParameterFloatAttributes().withLabel("Hz")));
+
+    // #10 high_cut_hz (1500 ~ 20000 Hz log, default 9500 Hz)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kHighCutHzParamId, 1 },
+        juce::String::fromUTF8("高切"),
+        makeSkewedRange(1500.0f, 20000.0f, 6000.0f, 1.0f),
+        9500.0f,
+        juce::AudioParameterFloatAttributes().withLabel("Hz")));
+
+    // #11 ducking (0% ~ 100%, default 0%)
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { kDuckingParamId, 1 },
+        juce::String::fromUTF8("智能闪避"),
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f),
+        0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // #12 color_mode (清澈现代 / 温暖模拟 / 复古颗粒, default 温暖模拟)
+    layout.add(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { kColorModeParamId, 1 },
+        juce::String::fromUTF8("质感染色"),
+        getColorModeDisplayNames(),
+        1));
+
+    // #13 freeze (关 / 开, default 关)
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { kFreezeParamId, 1 },
+        juce::String::fromUTF8("一键冻结"),
+        false));
+
+    // v0.2 (`width`) and v0.3 (`bass_mult`, `shimmer_amount`, `shimmer_pitch`) will be strictly appended here.
     return layout;
 }
 
@@ -42,62 +177,167 @@ bool RedemptionVerbProcessor::isBusesLayoutSupported(const BusesLayout& layouts)
 
 void RedemptionVerbProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    preparedSampleRate.store(sampleRate > 0.0 ? sampleRate : 48000.0, std::memory_order_relaxed);
+    const double sr = sampleRate > 0.0 ? sampleRate : 48000.0;
+    preparedSampleRate.store(sr, std::memory_order_relaxed);
     lastObservedBlockSize.store(samplesPerBlock, std::memory_order_relaxed);
     lastInputChannelCount.store(getTotalNumInputChannels(), std::memory_order_relaxed);
 
-    scratchL.fill(0.0f);
-    scratchR.fill(0.0f);
+    preDelay.prepare(sr);
+    inputFilter.prepare(sr);
+    engineSwitcher.prepare(sr, redemption::dsp::kSubBlockSize);
+    colorProcessor.prepare(sr);
+    smartDucker.prepare(sr);
+    spectrumFifo.reset();
+
+    mixSmoothCoeff = 1.0f - std::exp(-1.0f / static_cast<float>(0.015 * sr));
+    mixInitialized = false;
+
+    dryScratchL.fill(0.0f); dryScratchR.fill(0.0f);
+    preScratchL.fill(0.0f); preScratchR.fill(0.0f);
+    wetScratchL.fill(0.0f); wetScratchR.fill(0.0f);
 
     inputPeakL.store(0.0f, std::memory_order_relaxed);
     inputPeakR.store(0.0f, std::memory_order_relaxed);
     outputPeakL.store(0.0f, std::memory_order_relaxed);
     outputPeakR.store(0.0f, std::memory_order_relaxed);
+    duckingGrDb.store(0.0f, std::memory_order_relaxed);
 }
 
 void RedemptionVerbProcessor::releaseResources()
 {
-    scratchL.fill(0.0f);
-    scratchR.fill(0.0f);
+    preDelay.reset();
+    inputFilter.reset();
+    engineSwitcher.reset();
+    colorProcessor.reset();
+    smartDucker.reset();
+    spectrumFifo.reset();
+}
+
+void RedemptionVerbProcessor::timerCallback()
+{
+    if (engineSwitcher.consumePendingFreezeReset())
+    {
+        if (auto* p = apvts.getParameter(redemption::presets::kFreezeParamId))
+            p->setValueNotifyingHost(0.0f);
+    }
 }
 
 int RedemptionVerbProcessor::getRequestedModeIndex() const noexcept
 {
-    if (modeParamAtomic == nullptr)
+    if (modeParam == nullptr)
         return 0;
-
-    const int idx = static_cast<int>(std::lround(modeParamAtomic->load(std::memory_order_relaxed)));
+    const int idx = static_cast<int>(std::lround(modeParam->load(std::memory_order_relaxed)));
     return juce::jlimit(0, redemption::dsp::kTotalModeSlots - 1, idx);
 }
 
-void RedemptionVerbProcessor::processSubBlock(float* chL, float* chR, int numSamples, bool captureUiTelemetry,
+void RedemptionVerbProcessor::processSubBlock(float* chL, float* chR, int numSamples,
+                                              int safeModeIdx, double effectiveBpm, bool captureUiTelemetry,
                                               float& inPeakL, float& inPeakR, float& outPeakL, float& outPeakR) noexcept
 {
+    // 1. Copy dry input (defensively sanitizing NaN/Inf at boundary)
     for (int i = 0; i < numSamples; ++i)
     {
-        scratchL[static_cast<size_t>(i)] = chL[i];
-        scratchR[static_cast<size_t>(i)] = chR[i];
+        const float xL = std::isfinite(chL[i]) ? chL[i] : 0.0f;
+        const float xR = std::isfinite(chR[i]) ? chR[i] : 0.0f;
+        dryScratchL[static_cast<size_t>(i)] = xL;
+        dryScratchR[static_cast<size_t>(i)] = xR;
     }
 
-    // Phase 0 guardrail skeleton:
-    // Dry passthrough with piecewise +6 dBFS soft limiter (strict y = x when |x| <= 1.0).
+    // 2. Read atomic parameter targets (strictly zero locks, zero ValueTree)
+    const float targetMixNorm = std::clamp(mixParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    const float freePreMs     = preDelayMsParam->load(std::memory_order_relaxed);
+    const int   syncIdx       = static_cast<int>(std::lround(preDelaySyncParam->load(std::memory_order_relaxed)));
+    const float lowCutHz      = lowCutHzParam->load(std::memory_order_relaxed);
+    const float highCutHz     = highCutHzParam->load(std::memory_order_relaxed);
+    const float duckNorm      = std::clamp(duckingParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    const int   colorIdx      = static_cast<int>(std::lround(colorModeParam->load(std::memory_order_relaxed)));
+
+    redemption::dsp::EngineParams engParams;
+    engParams.decaySec     = decaySecParam->load(std::memory_order_relaxed);
+    engParams.sizeNorm     = std::clamp(sizeParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    engParams.dampingNorm  = std::clamp(dampingParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    engParams.modDepthNorm = std::clamp(modDepthParam->load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    engParams.bassMult     = 1.0f; // exposed in v0.3
+    engParams.freeze       = (freezeParam->load(std::memory_order_relaxed) >= 0.5f);
+
+    if (! mixInitialized)
+    {
+        currentMixNorm = targetMixNorm;
+        mixInitialized = true;
+    }
+
+    // 3. Dual-tap click/pitch-free Pre-Delay
+    const double targetPreDelayMs = redemption::dsp::DualTapPreDelay::computeTargetMs(freePreMs, syncIdx, effectiveBpm);
+    preDelay.setTargetDelayMs(targetPreDelayMs);
+    preDelay.processSubBlock(dryScratchL.data(), dryScratchR.data(),
+                             preScratchL.data(), preScratchR.data(), numSamples);
+
+    // 4. 12 dB/oct Input Low-Cut & High-Cut SVF
+    inputFilter.setTargets(lowCutHz, highCutHz);
+    inputFilter.processSubBlock(preScratchL.data(), preScratchR.data(), numSamples);
+
+    // 5. Multi-Engine Switcher -> v0.1 Dattorro Plate Engine
+    engineSwitcher.processSubBlock(safeModeIdx,
+                                   preScratchL.data(), preScratchR.data(),
+                                   wetScratchL.data(), wetScratchR.data(),
+                                   numSamples, engParams);
+
+    // 6. Three-mode Tonal Coloration (Clean / Warm / Vintage)
+    colorProcessor.setTargetMode(colorIdx);
+    colorProcessor.processSubBlock(wetScratchL.data(), wetScratchR.data(), numSamples);
+
+    // 7. SmartDucker (single-stage dB-domain 8ms/80ms smooth, up to -18 dB)
+    smartDucker.processSubBlock(dryScratchL.data(), dryScratchR.data(),
+                                wetScratchL.data(), wetScratchR.data(),
+                                numSamples, duckNorm);
+
+    // 8. Push mono-summed Dry & Wet into Lock-Free FFT FIFO ONLY when GUI is visible
+    if (captureUiTelemetry)
+    {
+        spectrumFifo.pushMonoSummed(dryScratchL.data(), dryScratchR.data(),
+                                    wetScratchL.data(), wetScratchR.data(),
+                                    numSamples);
+    }
+
+    // 9. Equal-Power Dry/Wet Mix (15 ms smoothed) + Piecewise +6 dBFS Soft Limiter
+    constexpr float kHalfPi = 1.5707963267948966f;
     for (int i = 0; i < numSamples; ++i)
     {
-        const float rawL = scratchL[static_cast<size_t>(i)];
-        const float rawR = scratchR[static_cast<size_t>(i)];
+        currentMixNorm += mixSmoothCoeff * (targetMixNorm - currentMixNorm);
 
-        const float outL = redemption::dsp::softClipPiecewise(rawL);
-        const float outR = redemption::dsp::softClipPiecewise(rawR);
+        // Snap exact endpoints to guarantee 0.0 passthrough error when mix == 0% and zero dry bleed at 100%
+        float dryGain, wetGain;
+        if (currentMixNorm <= 1.0e-5f && targetMixNorm <= 1.0e-5f)
+        {
+            dryGain = 1.0f;
+            wetGain = 0.0f;
+        }
+        else if (currentMixNorm >= 0.99999f && targetMixNorm >= 0.99999f)
+        {
+            dryGain = 0.0f;
+            wetGain = 1.0f;
+        }
+        else
+        {
+            dryGain = std::cos(currentMixNorm * kHalfPi);
+            wetGain = std::sin(currentMixNorm * kHalfPi);
+        }
+
+        const float dL = dryScratchL[static_cast<size_t>(i)];
+        const float dR = dryScratchR[static_cast<size_t>(i)];
+        const float wL = wetScratchL[static_cast<size_t>(i)];
+        const float wR = wetScratchR[static_cast<size_t>(i)];
+
+        const float outL = redemption::dsp::softClipPiecewise(dL * dryGain + wL * wetGain);
+        const float outR = redemption::dsp::softClipPiecewise(dR * dryGain + wR * wetGain);
 
         chL[i] = outL;
         chR[i] = outR;
 
         if (captureUiTelemetry)
         {
-            const float absInL = std::isfinite(rawL) ? std::abs(rawL) : 0.0f;
-            const float absInR = std::isfinite(rawR) ? std::abs(rawR) : 0.0f;
-            inPeakL  = juce::jmax(inPeakL, absInL);
-            inPeakR  = juce::jmax(inPeakR, absInR);
+            inPeakL  = juce::jmax(inPeakL,  std::abs(dL));
+            inPeakR  = juce::jmax(inPeakR,  std::abs(dR));
             outPeakL = juce::jmax(outPeakL, std::abs(outL));
             outPeakR = juce::jmax(outPeakR, std::abs(outR));
         }
@@ -120,7 +360,6 @@ void RedemptionVerbProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
     lastInputChannelCount.store(totalIn, std::memory_order_relaxed);
     lastObservedBlockSize.store(numSamples, std::memory_order_relaxed);
 
-    // Clear any extra channels beyond stereo defensively
     for (int ch = 2; ch < bufCh; ++ch)
         buffer.clear(ch, 0, numSamples);
 
@@ -141,19 +380,37 @@ void RedemptionVerbProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         buffer.clear(1, 0, numSamples);
     }
 
-    // Atomic-only parameter read + safe fallback for unimplemented mode slots
-    const int rawModeIdx = getRequestedModeIndex();
+    // Read host BPM (fallback strictly to 120 BPM when offline / unavailable)
+    double effectiveBpm = 120.0;
+    const double overrideBpm = offlineBpmOverride.load(std::memory_order_relaxed);
+    if (overrideBpm >= 20.0 && overrideBpm <= 300.0)
+    {
+        effectiveBpm = overrideBpm;
+    }
+    else if (auto* ph = getPlayHead())
+    {
+        if (const auto pos = ph->getPosition())
+        {
+            if (const auto bpmOpt = pos->getBpm())
+            {
+                if (*bpmOpt >= 20.0 && *bpmOpt <= 300.0)
+                    effectiveBpm = *bpmOpt;
+            }
+        }
+    }
+    lastHostBpm.store(effectiveBpm, std::memory_order_relaxed);
+
+    const int rawModeIdx  = getRequestedModeIndex();
     const int safeModeIdx = redemption::dsp::resolveSafeModeIndex(rawModeIdx, redemption::dsp::kMaxEnabledModeIndex);
     activeResolvedModeIndex.store(safeModeIdx, std::memory_order_relaxed);
 
-    // UI telemetry & future FFT FIFO gate: strictly skip when editor is closed or hidden
     const bool uiVisible = editorVisible.load(std::memory_order_relaxed);
     float blockInPeakL  = 0.0f;
     float blockInPeakR  = 0.0f;
     float blockOutPeakL = 0.0f;
     float blockOutPeakR = 0.0f;
 
-    // Fixed 64-sample sub-block chunking loop (handles any arbitrary/oversized host buffer safely)
+    // Fixed 64-sample sub-block chunking loop
     int offset = 0;
     while (offset < numSamples)
     {
@@ -161,7 +418,7 @@ void RedemptionVerbProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         float* chL = buffer.getWritePointer(0, offset);
         float* chR = buffer.getWritePointer(1, offset);
 
-        processSubBlock(chL, chR, subBlockSamples, uiVisible,
+        processSubBlock(chL, chR, subBlockSamples, safeModeIdx, effectiveBpm, uiVisible,
                         blockInPeakL, blockInPeakR, blockOutPeakL, blockOutPeakR);
 
         offset += subBlockSamples;
@@ -173,31 +430,156 @@ void RedemptionVerbProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
         inputPeakR.store(blockInPeakR, std::memory_order_relaxed);
         outputPeakL.store(blockOutPeakL, std::memory_order_relaxed);
         outputPeakR.store(blockOutPeakR, std::memory_order_relaxed);
+        duckingGrDb.store(smartDucker.getCurrentGrDb(), std::memory_order_relaxed);
         telemetryUpdates.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
+//==============================================================================
+// Message-Thread Parameter Snapshot, A/B Slots, Mix Lock, & Presets
+//==============================================================================
+RedemptionVerbProcessor::ParamMap RedemptionVerbProcessor::captureCurrentParams() const
+{
+    ParamMap result;
+    for (const char* id : redemption::presets::kV01ParamIds)
+    {
+        if (const auto* raw = apvts.getRawParameterValue(id))
+            result[id] = raw->load(std::memory_order_relaxed);
+    }
+    return result;
+}
+
+void RedemptionVerbProcessor::restoreParams(const ParamMap& map, bool respectMixLock)
+{
+    for (const char* id : redemption::presets::kV01ParamIds)
+    {
+        if (respectMixLock && mixLock && std::string(id) == redemption::presets::kMixParamId)
+            continue;
+
+        const auto it = map.find(id);
+        if (it == map.end())
+            continue;
+
+        if (auto* param = apvts.getParameter(id))
+        {
+            const float norm = param->convertTo0to1(it->second);
+            param->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, norm));
+        }
+    }
+}
+
+void RedemptionVerbProcessor::selectAbSlot(int slotIndex)
+{
+    const int targetSlot = (slotIndex == 1) ? 1 : 0;
+    if (targetSlot == activeAbSlot)
+        return;
+
+    // Save current active slot state before switching; A/B ALWAYS allows comparing different Mix values!
+    abSlots[static_cast<size_t>(activeAbSlot)] = captureCurrentParams();
+    activeAbSlot = targetSlot;
+    restoreParams(abSlots[static_cast<size_t>(activeAbSlot)], /*respectMixLock=*/false);
+}
+
+void RedemptionVerbProcessor::copyActiveAbToOther()
+{
+    const auto snapshot = captureCurrentParams();
+    abSlots[static_cast<size_t>(activeAbSlot)] = snapshot;
+    abSlots[static_cast<size_t>(1 - activeAbSlot)] = snapshot;
+}
+
+bool RedemptionVerbProcessor::applyPresetData(const redemption::presets::PresetData& preset, bool respectMixLock)
+{
+    if (preset.params.empty())
+        return false;
+
+    restoreParams(preset.params, respectMixLock);
+    currentPresetName        = preset.name;
+    currentPresetDescription = preset.description;
+    currentPresetFile        = preset.isFactory ? juce::File() : preset.sourceFile;
+    abSlots[static_cast<size_t>(activeAbSlot)] = captureCurrentParams();
+    return true;
+}
+
+bool RedemptionVerbProcessor::loadFactoryPreset(int factoryIndex)
+{
+    const auto& list = presetManager.getFactoryPresets();
+    if (factoryIndex < 0 || factoryIndex >= static_cast<int>(list.size()))
+        return false;
+    return applyPresetData(list[static_cast<size_t>(factoryIndex)], /*respectMixLock=*/true);
+}
+
+bool RedemptionVerbProcessor::loadUserPresetFile(const juce::File& file)
+{
+    redemption::presets::PresetData parsed;
+    if (! redemption::presets::PresetManager::loadPresetFile(file, parsed))
+        return false;
+    return applyPresetData(parsed, /*respectMixLock=*/true);
+}
+
+bool RedemptionVerbProcessor::saveCurrentAsUserPreset(const juce::String& name,
+                                                      juce::File& outSavedFile,
+                                                      const juce::File& userDir)
+{
+    redemption::presets::PresetData data;
+    data.schemaVersion = redemption::presets::kCurrentSchemaVersion;
+    data.name          = name.trim().isNotEmpty() ? name.trim() : juce::String::fromUTF8("未命名预设");
+    data.category      = juce::String::fromUTF8("用户预设");
+    data.isFactory     = false;
+    data.params        = captureCurrentParams(); // Note: mix_lock is NEVER included
+
+    if (! redemption::presets::PresetManager::saveUserPreset(data, outSavedFile, userDir))
+        return false;
+
+    currentPresetName = data.name;
+    currentPresetFile = outSavedFile;
+    return true;
+}
+
+bool RedemptionVerbProcessor::deleteCurrentUserPreset()
+{
+    if (! currentPresetFile.existsAsFile())
+        return false;
+
+    if (! redemption::presets::PresetManager::deleteUserPreset(currentPresetFile))
+        return false;
+
+    setCurrentPresetCustom();
+    return true;
+}
+
+//==============================================================================
+// Full UTF-8 JSON DAW State Persistence (with schemaVersion & Corrupt Tolerance)
+//==============================================================================
 void RedemptionVerbProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
+    // Sync current active A/B slot before serializing
+    abSlots[static_cast<size_t>(activeAbSlot)] = captureCurrentParams();
+
+    auto serializeMap = [](const ParamMap& m) -> juce::var {
+        auto obj = std::make_unique<juce::DynamicObject>();
+        for (const auto& [k, v] : m)
+            obj->setProperty(juce::Identifier(k), static_cast<double>(v));
+        return juce::var(obj.release());
+    };
+
     auto rootObj = std::make_unique<juce::DynamicObject>();
     rootObj->setProperty("schemaVersion", redemption::presets::kCurrentSchemaVersion);
     rootObj->setProperty("plugin", "RedemptionVerb");
     rootObj->setProperty("version", REDEMPTION_VERB_VERSION_STRING);
-
-    auto paramsObj = std::make_unique<juce::DynamicObject>();
-    paramsObj->setProperty(redemption::presets::kModeParamId, getRequestedModeIndex());
-
-    rootObj->setProperty("params", juce::var(paramsObj.release()));
+    rootObj->setProperty("currentPresetName", currentPresetName);
+    rootObj->setProperty("mixLock", mixLock);
+    rootObj->setProperty("activeAbSlot", activeAbSlot);
+    rootObj->setProperty("params", serializeMap(captureCurrentParams()));
+    rootObj->setProperty("slotA", serializeMap(abSlots[0]));
+    rootObj->setProperty("slotB", serializeMap(abSlots[1]));
 
     const juce::String jsonText = juce::JSON::toString(juce::var(rootObj.release()), true);
-    const auto utf8 = jsonText.toRawUTF8();
-    const auto numBytes = jsonText.getNumBytesAsUTF8();
-    destData.replaceAll(utf8, numBytes);
+    destData.replaceAll(jsonText.toRawUTF8(), jsonText.getNumBytesAsUTF8());
 }
 
 void RedemptionVerbProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
-    if (data == nullptr || sizeInBytes <= 0 || sizeInBytes > 1024 * 1024)
+    if (data == nullptr || sizeInBytes <= 0 || sizeInBytes > 2 * 1024 * 1024)
         return;
 
     const auto* bytePtr = static_cast<const char*>(data);
@@ -206,8 +588,7 @@ void RedemptionVerbProcessor::setStateInformation(const void* data, int sizeInBy
 
     const juce::String jsonText = juce::String::fromUTF8(bytePtr, sizeInBytes);
     juce::var parsed;
-    const auto parseResult = juce::JSON::parse(jsonText, parsed);
-    if (parseResult.failed() || ! parsed.isObject())
+    if (juce::JSON::parse(jsonText, parsed).failed() || ! parsed.isObject())
         return;
 
     const auto* rootObj = parsed.getDynamicObject();
@@ -215,33 +596,53 @@ void RedemptionVerbProcessor::setStateInformation(const void* data, int sizeInBy
         return;
 
     const auto schemaVar = rootObj->getProperty("schemaVersion");
-    if (! (schemaVar.isInt() || schemaVar.isInt64()))
-        return;
-    if (static_cast<int>(schemaVar) < 1)
+    if (! (schemaVar.isInt() || schemaVar.isInt64()) || static_cast<int>(schemaVar) < 1)
         return;
 
     const auto paramsVar = rootObj->getProperty("params");
     if (! paramsVar.isObject())
         return;
 
-    const auto* paramsObj = paramsVar.getDynamicObject();
-    if (paramsObj == nullptr)
-        return;
-
-    if (paramsObj->hasProperty(redemption::presets::kModeParamId))
-    {
-        const auto modeVar = paramsObj->getProperty(redemption::presets::kModeParamId);
-        if (modeVar.isInt() || modeVar.isInt64() || modeVar.isDouble())
+    auto parseParamObject = [](const juce::var& v) -> ParamMap {
+        ParamMap out;
+        if (const auto* obj = v.getDynamicObject())
         {
-            const int clampedMode = juce::jlimit(0, redemption::dsp::kTotalModeSlots - 1,
-                                                 static_cast<int>(std::lround(static_cast<double>(modeVar))));
-            if (auto* param = apvts.getParameter(redemption::presets::kModeParamId))
+            const auto& props = obj->getProperties();
+            for (int i = 0; i < props.size(); ++i)
             {
-                const float norm = param->convertTo0to1(static_cast<float>(clampedMode));
-                param->setValueNotifyingHost(norm);
+                const auto& val = props.getValueAt(i);
+                if (val.isDouble() || val.isInt() || val.isInt64() || val.isBool())
+                    out[props.getName(i).toString().toStdString()] = static_cast<float>(static_cast<double>(val));
             }
         }
+        return out;
+    };
+
+    const ParamMap incomingParams = parseParamObject(paramsVar);
+    if (incomingParams.empty())
+        return;
+
+    // Valid payload confirmed -> apply atomically!
+    // Per design.md: DAW state restore directly restores saved mix & mixLock without mix_lock interception.
+    restoreParams(incomingParams, /*respectMixLock=*/false);
+
+    if (rootObj->hasProperty("mixLock") && rootObj->getProperty("mixLock").isBool())
+        mixLock = static_cast<bool>(rootObj->getProperty("mixLock"));
+
+    if (rootObj->hasProperty("activeAbSlot"))
+        activeAbSlot = (static_cast<int>(rootObj->getProperty("activeAbSlot")) == 1) ? 1 : 0;
+
+    if (rootObj->hasProperty("currentPresetName"))
+    {
+        const auto nameStr = rootObj->getProperty("currentPresetName").toString().trim();
+        if (nameStr.isNotEmpty())
+            currentPresetName = nameStr;
     }
+
+    const auto parsedA = parseParamObject(rootObj->getProperty("slotA"));
+    const auto parsedB = parseParamObject(rootObj->getProperty("slotB"));
+    abSlots[0] = parsedA.empty() ? captureCurrentParams() : parsedA;
+    abSlots[1] = parsedB.empty() ? captureCurrentParams() : parsedB;
 }
 
 juce::AudioProcessorEditor* RedemptionVerbProcessor::createEditor()

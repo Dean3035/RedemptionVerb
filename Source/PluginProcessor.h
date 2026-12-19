@@ -3,17 +3,30 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <map>
+#include <string>
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
 #include "DSP/AudioGuardrails.h"
+#include "DSP/ColorProcessor.h"
+#include "DSP/DattorroPlateEngine.h"
+#include "DSP/EngineSwitcher.h"
+#include "DSP/InputFilterSVF.h"
+#include "DSP/PreDelay.h"
+#include "DSP/SmartDucker.h"
+#include "DSP/SpectrumFifo.h"
+#include "Presets/PresetManager.h"
 #include "Presets/PresetSchema.h"
 
-class RedemptionVerbProcessor final : public juce::AudioProcessor
+class RedemptionVerbProcessor final : public juce::AudioProcessor,
+                                      private juce::Timer
 {
 public:
+    using ParamMap = std::map<std::string, float>;
+
     RedemptionVerbProcessor();
-    ~RedemptionVerbProcessor() override = default;
+    ~RedemptionVerbProcessor() override;
 
     //==========================================================================
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
@@ -33,13 +46,13 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override { return 20.0; }
 
     //==========================================================================
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram(int) override {}
-    const juce::String getProgramName(int) override { return juce::String::fromUTF8("默认"); }
+    const juce::String getProgramName(int) override { return currentPresetName; }
     void changeProgramName(int, const juce::String&) override {}
 
     //==========================================================================
@@ -52,7 +65,29 @@ public:
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
     const juce::AudioProcessorValueTreeState& getAPVTS() const noexcept { return apvts; }
 
-    // UI visibility & lock-free telemetry accessors
+    // Message-Thread non-automated state: Mix Lock, A/B Slots, & Presets
+    void setMixLock(bool locked) noexcept { mixLock = locked; }
+    [[nodiscard]] bool isMixLock() const noexcept { return mixLock; }
+
+    [[nodiscard]] int getActiveAbSlot() const noexcept { return activeAbSlot; }
+    void selectAbSlot(int slotIndex);
+    void copyActiveAbToOther();
+
+    [[nodiscard]] const redemption::presets::PresetManager& getPresetManager() const noexcept { return presetManager; }
+    [[nodiscard]] const juce::String& getCurrentPresetName() const noexcept { return currentPresetName; }
+    [[nodiscard]] const juce::String& getCurrentPresetDescription() const noexcept { return currentPresetDescription; }
+    [[nodiscard]] const juce::File& getCurrentPresetFile() const noexcept { return currentPresetFile; }
+    void setCurrentPresetCustom() { currentPresetName = juce::String::fromUTF8("自定义"); currentPresetDescription.clear(); currentPresetFile = {}; }
+
+    bool applyPresetData(const redemption::presets::PresetData& preset, bool respectMixLock = true);
+    bool loadFactoryPreset(int factoryIndex);
+    bool loadUserPresetFile(const juce::File& file);
+    bool saveCurrentAsUserPreset(const juce::String& name,
+                                 juce::File& outSavedFile,
+                                 const juce::File& userDir = redemption::presets::PresetManager::getDefaultUserPresetsDirectory());
+    bool deleteCurrentUserPreset();
+
+    // UI visibility & lock-free audio-to-UI telemetry
     void setEditorVisible(bool visible) noexcept { editorVisible.store(visible, std::memory_order_relaxed); }
     [[nodiscard]] bool isEditorVisible() const noexcept { return editorVisible.load(std::memory_order_relaxed); }
 
@@ -60,7 +95,12 @@ public:
     [[nodiscard]] float getInputPeakR() const noexcept { return inputPeakR.load(std::memory_order_relaxed); }
     [[nodiscard]] float getOutputPeakL() const noexcept { return outputPeakL.load(std::memory_order_relaxed); }
     [[nodiscard]] float getOutputPeakR() const noexcept { return outputPeakR.load(std::memory_order_relaxed); }
+    [[nodiscard]] float getDuckingGrDb() const noexcept { return duckingGrDb.load(std::memory_order_relaxed); }
+    [[nodiscard]] double getHostBpm() const noexcept { return lastHostBpm.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t getTelemetryUpdateCount() const noexcept { return telemetryUpdates.load(std::memory_order_relaxed); }
+
+    redemption::dsp::LockFreeSpectrumFifo& getSpectrumFifo() noexcept { return spectrumFifo; }
+    const redemption::dsp::LockFreeSpectrumFifo& getSpectrumFifo() const noexcept { return spectrumFifo; }
 
     [[nodiscard]] int getRequestedModeIndex() const noexcept;
     [[nodiscard]] int getActiveResolvedModeIndex() const noexcept { return activeResolvedModeIndex.load(std::memory_order_relaxed); }
@@ -69,23 +109,78 @@ public:
     [[nodiscard]] int getLastObservedBlockSize() const noexcept { return lastObservedBlockSize.load(std::memory_order_relaxed); }
     [[nodiscard]] int getLastInputChannelCount() const noexcept { return lastInputChannelCount.load(std::memory_order_relaxed); }
 
+    // Test/diagnostic helper to allow deterministic BPM override in offline tests when no DAW PlayHead exists
+    void setOfflineBpmOverride(double bpmOrZeroForDefault) noexcept
+    {
+        offlineBpmOverride.store(bpmOrZeroForDefault, std::memory_order_relaxed);
+    }
+
 private:
-    void processSubBlock(float* chL, float* chR, int numSamples, bool captureUiTelemetry,
+    void timerCallback() override;
+    ParamMap captureCurrentParams() const;
+    void restoreParams(const ParamMap& map, bool respectMixLock);
+
+    void processSubBlock(float* chL, float* chR, int numSamples,
+                         int safeModeIdx, double effectiveBpm, bool captureUiTelemetry,
                          float& inPeakL, float& inPeakR, float& outPeakL, float& outPeakR) noexcept;
 
     juce::AudioProcessorValueTreeState apvts;
-    std::atomic<float>* modeParamAtomic = nullptr;
+
+    // Cached atomic parameter pointers (audio thread reads ONLY these; zero ValueTree access)
+    std::atomic<float>* modeParam         = nullptr;
+    std::atomic<float>* mixParam          = nullptr;
+    std::atomic<float>* preDelayMsParam   = nullptr;
+    std::atomic<float>* preDelaySyncParam = nullptr;
+    std::atomic<float>* decaySecParam     = nullptr;
+    std::atomic<float>* sizeParam         = nullptr;
+    std::atomic<float>* dampingParam      = nullptr;
+    std::atomic<float>* modDepthParam     = nullptr;
+    std::atomic<float>* lowCutHzParam     = nullptr;
+    std::atomic<float>* highCutHzParam    = nullptr;
+    std::atomic<float>* duckingParam      = nullptr;
+    std::atomic<float>* colorModeParam    = nullptr;
+    std::atomic<float>* freezeParam       = nullptr;
+
+    // Shared outer shell + v0.1 Dattorro Plate core
+    redemption::dsp::DualTapPreDelay     preDelay;
+    redemption::dsp::InputFilterSVF      inputFilter;
+    redemption::dsp::DattorroPlateEngine plateEngine;
+    redemption::dsp::EngineSwitcher      engineSwitcher;
+    redemption::dsp::ColorProcessor      colorProcessor;
+    redemption::dsp::SmartDucker         smartDucker;
 
     // Pre-allocated fixed 64-sample scratch buffers (zero heap allocation in processBlock)
-    std::array<float, redemption::dsp::kSubBlockSize> scratchL {};
-    std::array<float, redemption::dsp::kSubBlockSize> scratchR {};
+    std::array<float, redemption::dsp::kSubBlockSize> dryScratchL {};
+    std::array<float, redemption::dsp::kSubBlockSize> dryScratchR {};
+    std::array<float, redemption::dsp::kSubBlockSize> preScratchL {};
+    std::array<float, redemption::dsp::kSubBlockSize> preScratchR {};
+    std::array<float, redemption::dsp::kSubBlockSize> wetScratchL {};
+    std::array<float, redemption::dsp::kSubBlockSize> wetScratchR {};
 
-    // Lock-free UI visibility gate & telemetry
+    // Smooth equal-power Dry/Wet mixer state (15 ms smoothing)
+    float mixSmoothCoeff = 0.0014f;
+    float currentMixNorm = 0.25f;
+    bool  mixInitialized = false;
+
+    // Message-Thread-only non-automated state (NEVER touched by processBlock)
+    bool mixLock = false;
+    int  activeAbSlot = 0;
+    std::array<ParamMap, 2> abSlots;
+    redemption::presets::PresetManager presetManager;
+    juce::String currentPresetName { juce::String::fromUTF8("默认") };
+    juce::String currentPresetDescription;
+    juce::File   currentPresetFile;
+
+    // Lock-free UI visibility gate, FFT FIFO, & telemetry
+    redemption::dsp::LockFreeSpectrumFifo spectrumFifo;
     std::atomic<bool> editorVisible { false };
-    std::atomic<float> inputPeakL { 0.0f };
-    std::atomic<float> inputPeakR { 0.0f };
-    std::atomic<float> outputPeakL { 0.0f };
-    std::atomic<float> outputPeakR { 0.0f };
+    std::atomic<float> inputPeakL   { 0.0f };
+    std::atomic<float> inputPeakR   { 0.0f };
+    std::atomic<float> outputPeakL  { 0.0f };
+    std::atomic<float> outputPeakR  { 0.0f };
+    std::atomic<float> duckingGrDb  { 0.0f };
+    std::atomic<double> lastHostBpm { 120.0 };
+    std::atomic<double> offlineBpmOverride { 0.0 };
     std::atomic<std::uint64_t> telemetryUpdates { 0 };
 
     std::atomic<int> activeResolvedModeIndex { 0 };

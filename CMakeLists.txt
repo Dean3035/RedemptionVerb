@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(RedemptionVerb VERSION 0.0.1 LANGUAGES C CXX)
+project(RedemptionVerb VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -49,10 +49,20 @@ target_sources(RedemptionVerb
         Source/PluginProcessor.h
         Source/PluginProcessor.cpp
         Source/DSP/AudioGuardrails.h
+        Source/DSP/IReverbEngine.h
+        Source/DSP/PreDelay.h
+        Source/DSP/InputFilterSVF.h
+        Source/DSP/EngineSwitcher.h
+        Source/DSP/DattorroPlateEngine.h
+        Source/DSP/ColorProcessor.h
+        Source/DSP/SmartDucker.h
+        Source/DSP/SpectrumFifo.h
         Source/Presets/PresetSchema.h
+        Source/Presets/PresetManager.h
         Source/UI/Theme.h
         Source/UI/UiSettings.h
         Source/UI/CyberLookAndFeel.h
+        Source/UI/SpectrumAnalyzer.h
         Source/UI/PluginEditor.h
         Source/UI/PluginEditor.cpp
 )
@@ -69,7 +79,7 @@ target_compile_definitions(RedemptionVerb
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_DISPLAY_SPLASH_SCREEN=0
         REDEMPTION_VERB_VERSION_STRING="${PROJECT_VERSION}"
-        REDEMPTION_VERB_STAGE_LABEL="Phase 0"
+        REDEMPTION_VERB_STAGE_LABEL="v0.1"
 )
 
 if(MSVC)

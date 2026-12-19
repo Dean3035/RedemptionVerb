@@ -7,6 +7,7 @@
 
 #include "../PluginProcessor.h"
 #include "CyberLookAndFeel.h"
+#include "SpectrumAnalyzer.h"
 #include "Theme.h"
 #include "UiSettings.h"
 
@@ -22,8 +23,6 @@ public:
     void visibilityChanged() override;
     void parentHierarchyChanged() override;
 
-    // Programmatic discrete zoom (85%..200%); scales child ContentComponent cleanly
-    // without touching AudioProcessorEditor's VST3 hostScaleTransform.
     void applyUiScale(float newScale, bool persistToDisk = true);
     [[nodiscard]] float getCurrentUiScale() const noexcept { return currentUiScale; }
 
@@ -46,9 +45,14 @@ private:
     void timerCallback() override;
     void syncEditorVisibility();
     void setupControls();
+    void syncUiFromProcessorState();
+
     void openZoomMenu();
     void openSyncMenu();
+    void openPresetMenu();
+    void promptSaveUserPreset();
     void updatePreDelayDisplay();
+    void updateFreezeButtonLabel();
     void setHoverHint(const juce::String& text);
     void clearHoverHint();
 
@@ -65,22 +69,22 @@ private:
     RedemptionVerbProcessor& processorRef;
     redemption::ui::CyberLookAndFeel cyberLnf;
     ContentCanvas contentCanvas;
+    redemption::ui::LiveSpectrumAnalyzer spectrumAnalyzer;
 
     float currentUiScale = redemption::ui::kDefaultUiScale;
     bool lastVisibleState = false;
 
     // Top HUD controls
     juce::ComboBox modeCombo;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttachment;
-
     std::array<juce::TextButton, 3> colorButtons;
+    juce::TextButton presetButton;
     juce::TextButton slotAButton;
     juce::TextButton slotBButton;
+    juce::TextButton abCopyButton;
     juce::TextButton mixLockButton;
     juce::TextButton zoomButton;
 
-    // Bottom interactive knobs & buttons (UI preview wired to live EQ/Envelope visualizer in Phase 0;
-    // APVTS DSP attachments arrive cleanly in Phase 1 / v0.2 / v0.3)
+    // Bottom interactive knobs & buttons
     std::unique_ptr<redemption::ui::CyberKnobTile> decayKnob;
     std::unique_ptr<redemption::ui::CyberKnobTile> preDelayKnob;
     std::unique_ptr<redemption::ui::CyberKnobTile> sizeKnob;
@@ -97,7 +101,20 @@ private:
     juce::TextButton syncPillButton;
     juce::TextButton freezeButton;
 
-    int preDelaySyncIndex = 0; // 0 = 自由(ms), 1..8 = beat divisions
+    // Live APVTS attachments (destroyed before knobs/buttons via declaration order)
+    using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
+    std::unique_ptr<SliderAttachment> decayAtt;
+    std::unique_ptr<SliderAttachment> preDelayAtt;
+    std::unique_ptr<SliderAttachment> sizeAtt;
+    std::unique_ptr<SliderAttachment> dampingAtt;
+    std::unique_ptr<SliderAttachment> duckingAtt;
+    std::unique_ptr<SliderAttachment> mixAtt;
+    std::unique_ptr<SliderAttachment> lowCutAtt;
+    std::unique_ptr<SliderAttachment> highCutAtt;
+    std::unique_ptr<SliderAttachment> modDepthAtt;
+    std::unique_ptr<ButtonAttachment> freezeAtt;
+
     juce::String activeHoverHint;
 
     // Cached layout regions inside logical 960 x 560 canvas
@@ -109,7 +126,6 @@ private:
     juce::Rectangle<int> footerBounds;
 
     // Smoothed live UI telemetry (fed strictly from lock-free processor atomics)
-    float displayDryPeak    = 0.0f;
     float displayOutPeak    = 0.0f;
     float displayDuckGrDb   = 0.0f;
     float clipHoldIntensity = 0.0f;
